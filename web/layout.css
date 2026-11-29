@@ -425,6 +425,9 @@
   height: 32px;
   flex-shrink: 0;
 }
+.source-icon svg {
+  fill: currentColor;
+}
 
 .status-line {
   white-space: nowrap;
