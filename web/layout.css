@@ -1,4 +1,3 @@
-
 .main {
   min-height: 100vh;
   app-region: drag;
@@ -19,15 +18,17 @@
 .content {
   display: flex;
   min-height: 100vh;
-  line-height: 1.1;
+  line-height: 1.2;
   text-align: center;
   justify-content: center;
   user-select: none;
   padding: 0 16px;
   gap: 8px;
+  box-sizing: border-box;
 }
 .desc {
-  font-size: 14px;
+  font-size: 13px;
+  line-height: 1.35;
   opacity: 0.8;
   padding-left: 10px;
   padding-bottom: 2px;
@@ -59,54 +60,63 @@
 }
 .right {
   position: relative;
+  flex: 1;
+  min-width: 0;
   width: calc(100% - 188px);
   text-align: left;
   display: flex;
   flex-direction: column;
-  padding: 0 16px 16px;
+  padding: 8px 16px 12px;
   box-sizing: border-box;
   overflow: hidden;
 }
 .content.borderless .right {
-  padding-top: 44px;
+  padding-top: 32px;
 }
 .title {
-  font-size: 25px;
-  padding: 2px 10px 6px;
+  font-size: 24px;
+  font-weight: 600;
+  line-height: 1.2;
+  padding: 2px 10px 4px;
 }
 .btn-install {
   app-region: no-drag;
-  height: 40px;
-  width: 140px;
+  height: 36px;
+  width: 132px;
   position: absolute;
-  bottom: 20px;
-  right: 8px;
+  bottom: 14px;
+  right: 12px;
 }
 .btn-install.btn-install-2rd {
-  right: 158px;
+  right: 152px;
   width: auto;
-  min-width: 100px;
+  min-width: 96px;
   white-space: nowrap;
 }
 .btn-install svg {
-  width: 20px;
+  width: 18px;
   margin-right: 6px;
-  margin-left: -6px;
-  padding-top: 2px;
+  margin-left: -4px;
+  padding-top: 1px;
 }
 .actions {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding-top: 16px;
+  gap: 6px;
+  padding-top: 10px;
   app-region: no-drag;
+}
+.content.borderless .actions {
+  padding-top: 6px;
+  gap: 5px;
 }
 .read,
 .lnk {
   align-items: center;
-  gap: 4px;
-  padding-left: 12px;
+  gap: 6px;
+  padding-left: 10px;
   font-size: 13px;
+  line-height: 18px;
   display: flex;
   flex-wrap: wrap;
 }
@@ -116,15 +126,23 @@
 }
 .more {
   align-items: flex-start;
-  gap: 6px;
-  padding-top: 8px;
+  gap: 4px;
+  padding-top: 4px;
   padding-left: 10px;
   font-size: 13px;
+  line-height: 17px;
   display: flex;
   flex-direction: column;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.content.borderless .more {
+  padding-top: 2px;
+  gap: 3px;
 }
 .more svg {
   width: 12px;
+  height: 12px;
   position: relative;
   top: 2px;
   padding-left: 2px;
@@ -135,19 +153,44 @@
 }
 .more a {
   cursor: pointer;
-  font-family: Consolas, "Courier New", Microsoft Yahei;
-  opacity: 0.8;
+  font-family: Consolas, 'Courier New', 'Microsoft YaHei UI', 'Microsoft YaHei', monospace;
+  opacity: 0.85;
   font-size: 12px;
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.more .path-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  overflow: visible;
+}
+.more .path-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.more .path-link svg {
+  flex-shrink: 0;
+  top: 0;
+  padding-left: 0;
+}
+.more .path-readonly {
+  cursor: default;
+  font-family: Consolas, 'Courier New', 'Microsoft YaHei UI', 'Microsoft YaHei', monospace;
+  opacity: 0.85;
+  font-size: 12px;
+}
 .finish-text {
   text-align: center;
   opacity: 0.9;
   width: 100%;
-  padding: 32px 10px;
+  box-sizing: border-box;
+  padding: 28px 10px;
   font-size: 18px;
   display: flex;
   justify-content: center;
@@ -156,6 +199,7 @@
 }
 .finish-text svg {
   width: 24px;
+  flex-shrink: 0;
 }
 .progress-bar {
   position: fixed;
@@ -168,14 +212,22 @@
   width: 30%;
 }
 .step-desc {
-  padding: 14px 10px;
+  padding: 10px 10px 6px;
   font-size: 14px;
+  line-height: 18px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
+}
+.content.borderless .step-desc {
+  padding: 4px 10px 4px;
+  font-size: 13px;
+  line-height: 17px;
+  gap: 4px;
 }
 .substep {
   display: flex;
+  align-items: center;
   gap: 6px;
 }
 .substep .fui-Spinner__spinner {
@@ -186,20 +238,30 @@
 .substep-done {
   width: 16px;
   height: 16px;
-  display: block;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
 }
 .substep.done {
   font-size: 13px;
   opacity: 0.8;
 }
+.content.borderless .substep.done {
+  font-size: 12.5px;
+}
 .current-status {
   position: relative;
   max-width: 100%;
   font-size: 12px;
-  opacity: 0.7;
-  padding-left: 14px;
-  margin-top: -6px;
-  font-family: Consolas, "Courier New", Microsoft Yahei;
+  line-height: 16px;
+  opacity: 0.78;
+  padding-left: 10px;
+  margin-top: 0;
+  font-family: Consolas, 'Courier New', 'Microsoft YaHei UI', 'Microsoft YaHei', monospace;
+}
+.content.borderless .current-status {
+  line-height: 15px;
 }
 .current-status.ellipsis {
   overflow: hidden;
@@ -240,41 +302,84 @@
 }
 .controls .cont-close:hover {
   background: #c42b1c;
+  color: #fff;
 }
 .controls .cont-minimize:hover {
-  background: rgba(255, 255, 255, 0.07);
+  background: rgba(128, 128, 128, 0.14);
 }
 .dialog {
-  position: fixed;
-  top: 4px;
-  left: 16px;
-  right: 16px;
-  bottom: 0;
-  background: var(--colorNeutralBackground1, #111);
-  z-index: 5;
+  height: 100vh;
+  width: 100%;
+  box-sizing: border-box;
+  background: transparent;
+  display: flex;
+  flex-direction: column;
+  padding: 16px 24px;
+  user-select: none;
+  outline: none;
 }
-.prompt-items {
-  font-size: 12px;
-  opacity: 0.8;
-  padding-left: 28px;
-  max-height: 90px;
-  overflow: auto;
+.main.borderless .dialog {
+  padding-top: 28px;
+}
+.dialog-title .title {
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.25;
+  padding: 0 0 6px;
+}
+.dialog-desc .desc {
+  font-size: 13px;
+  line-height: 1.45;
+  padding: 0;
+  opacity: 0.82;
+}
+.dialog-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+.dialog-footer {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+  padding-top: 8px;
   app-region: no-drag;
+}
+.dialog-footer .btn-install {
+  position: static;
+  height: 32px;
+  width: auto;
+  min-width: 88px;
+  padding: 0 16px;
 }
 .cdk-input {
   app-region: no-drag;
-  margin: 20px 10px 12px;
-  width: 320px;
+  margin: 8px 0 6px;
+  width: 100%;
+  box-sizing: border-box;
 }
 .cdk-input input {
   font-family: Consolas, monospace !important;
 }
+.cdk-link {
+  font-size: 13px;
+  line-height: 1.4;
+  app-region: no-drag;
+}
+.cdk-link a {
+  cursor: pointer;
+}
 .card {
-  padding: 8px 10px;
+  box-sizing: border-box;
+  padding: 8px 6px;
   font-size: 12px;
-  opacity: 0.6;
-  border: 1px solid #fff;
-  border-radius: 5px;
+  color: var(--colorNeutralForeground1);
+  background: var(--colorNeutralBackgroundAlpha2);
+  border: 1px solid var(--colorNeutralStroke1);
+  border-radius: 6px;
   width: 74px;
   height: 74px;
   text-align: center;
@@ -282,52 +387,96 @@
   flex-direction: column;
   justify-content: space-evenly;
   align-items: center;
+  gap: 4px;
   cursor: pointer;
-  transition: all 0.1s ease-in-out;
+  transition:
+    background-color 0.1s ease-in-out,
+    border-color 0.1s ease-in-out,
+    box-shadow 0.1s ease-in-out;
 }
 .card:hover {
-  opacity: 1;
+  background: var(--colorNeutralBackground1Hover);
+  border-color: var(--colorBrandStroke1);
 }
 .card.active {
-  background: rgba(255, 255, 255, 0.1);
-  opacity: 1;
+  background: var(--colorBrandBackground2);
+  border-color: var(--colorBrandBackground);
+  box-shadow: inset 0 0 0 1px var(--colorBrandBackground);
+}
+.card span {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .card-container {
-  padding: 8px 10px;
+  padding: 8px 0;
   display: flex;
-  gap: 18px;
+  flex-wrap: wrap;
+  gap: 10px;
   justify-content: center;
   align-items: center;
-  height: 150px;
   app-region: no-drag;
 }
 .card svg,
 .source-icon svg,
 .source-icon {
-  width: 40px;
-  height: 40px;
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
 }
 
-.status-line { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-/* three rows between the counter line and the cancel button */
+.status-line {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* two rows between the counter line and the cancel button, no scrollbar */
 .active-files {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  height: 40px;
-  overflow-y: auto;
-  padding-top: 4px;
+  max-height: 34px;
+  overflow: hidden;
+  margin-top: 4px;
   font-size: 11px;
-  app-region: no-drag;
+  line-height: 16px;
 }
-/* same distance from the bottom as the install button, lower to leave room for the list */
-.progress .btn-install { height: 30px; }
-.active-files::-webkit-scrollbar { width: 4px; }
-.active-files::-webkit-scrollbar-thumb { background: var(--colorBrandForeground1); border-radius: 4px; }
-.active-files::-webkit-scrollbar-track { background: var(--colorBrandBackground); }
-.active-files::-webkit-scrollbar-thumb:hover { background: var(--colorBrandForeground2); }
-.active-file { display: flex; justify-content: space-between; gap: 8px; }
-.active-file > span { white-space: nowrap; }
-.active-file-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.progress-bar.indeterminate { width: 30%; animation: progress-indeterminate 1.5s infinite linear; }
-@keyframes progress-indeterminate { from { left: -30%; } to { left: 100%; } }
+.content.borderless .active-files {
+  margin-top: 3px;
+  max-height: 32px;
+  line-height: 15px;
+}
+.progress .btn-install {
+  height: 28px;
+  bottom: 10px;
+  width: auto;
+  min-width: 84px;
+  padding: 0 14px;
+  font-size: 13px;
+}
+.active-file {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+.active-file > span {
+  white-space: nowrap;
+}
+.active-file-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.progress-bar.indeterminate {
+  width: 30%;
+  animation: progress-indeterminate 1.5s infinite linear;
+}
+@keyframes progress-indeterminate {
+  from {
+    left: -30%;
+  }
+  to {
+    left: 100%;
+  }
+}

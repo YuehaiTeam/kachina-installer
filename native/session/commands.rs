@@ -15,7 +15,7 @@ use crate::session::state::{
     Renderer, SourceItem, Theme, UiSession, UiState,
 };
 use crate::session::types::{SessionInput, Settings, SourceField};
-use crate::session::ui::{GuiUi, PluginHub, PromptHub};
+use crate::session::ui::{GuiUi, PluginHub};
 use crate::session::ProjectConfig;
 use crate::utils::code::{
     coded_for_mirrorc_response, coded_from_error, Attach, Coded, MIRRORC_CONFIG_INVALID,
@@ -25,7 +25,6 @@ use crate::utils::error::{IntoAnyhow, TACommandError, TAResult};
 
 #[derive(Clone, Default)]
 pub struct SessionState {
-    pub prompts: Arc<PromptHub>,
     pub plugins: Arc<PluginHub>,
 }
 
@@ -458,7 +457,6 @@ pub async fn handle_intent(
             ok(())
         }
         Intent::Answer { id, ok: accepted } => {
-            ctx.session.prompts.answer(&id, accepted).await;
             apply_locked(&gui, Intent::Answer { id, ok: accepted });
             gui.emit(handle);
             ok(())
@@ -547,7 +545,6 @@ async fn handle_start(
     let uninstall = matches!(base.mode, Mode::Uninstall);
     let ui = GuiUi::new(
         handle.clone(),
-        ctx.session.prompts.clone(),
         ctx.session.plugins.clone(),
         settings.auto_answer,
         gui.session.clone(),
@@ -804,7 +801,6 @@ mod tests {
         ));
         let ui = GuiUi::new(
             HostHandle::detached(),
-            Arc::default(),
             Arc::default(),
             false,
             gui.session.clone(),

@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::cli::arg::InstallArgs;
 use crate::installer::uninstall::delete_self_on_exit;
 use crate::session::commands::{GuiRuntime, SessionState};
-use crate::session::state::CancelState;
+use crate::session::state::{CancelState, Prompt};
 use crate::session::types::SessionInput;
 use crate::utils::code::{Attach, Coded, PLUGIN_HOST_FAILED, TEMP_DIR_UNAVAILABLE, WEBVIEW2_FAULT};
 use crate::utils::taskdialog::{
@@ -203,6 +203,62 @@ pub(crate) fn confirm_close(action: CloseAction, parent: HWND) -> bool {
     ) == IDOK.0
 }
 
+/// Title and message of `prompt`. Copy that names the items in its sentence
+/// (`{items}`) gets them there; otherwise they follow as a list, one per line.
+pub(crate) fn prompt_copy(prompt: &Prompt) -> (String, String) {
+    use crate::utils::i18n;
+    let items = prompt.items.join("\n");
+    let mut owned: Vec<(String, String)> = vec![("items".into(), items.clone())];
+    for (k, v) in &prompt.params {
+        owned.push(((*k).to_string(), v.clone()));
+    }
+    let params: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let message_key = format!("prompt.{}.message", prompt.kind);
+    let mut message = i18n::t(&message_key, &params);
+    if !items.is_empty() && !i18n::t(&message_key, &[]).contains("{items}") {
+        message.push_str("\n\n");
+        message.push_str(&items);
+    }
+    (
+        i18n::t(&format!("prompt.{}.title", prompt.kind), &params),
+        message,
+    )
+}
+
+/// Ask the user to confirm `prompt` in a native TaskDialog owned by `parent`.
+pub(crate) async fn confirm_prompt(prompt: &Prompt, parent: HwndParent) -> bool {
+    use crate::utils::i18n;
+    let (title, message) = prompt_copy(prompt);
+    let ok = i18n::t("dialog.ok", &[]);
+    let cancel = i18n::t("dialog.cancel", &[]);
+    tokio::task::spawn_blocking(move || {
+        task_dialog(
+            TaskDialogRequest {
+                title,
+                content: message,
+                expanded: None,
+                footer: None,
+                buttons: vec![
+                    CommandLink {
+                        id: IDOK.0,
+                        text: ok,
+                    },
+                    CommandLink {
+                        id: ID_CLOSE,
+                        text: cancel,
+                    },
+                ],
+            },
+            parent.hwnd(),
+        ) == IDOK.0
+    })
+    .await
+    .unwrap_or(false)
+}
+
 /// End the process without waiting for the running session. What it leaves
 /// in the staging directory is cleaned up or recovered by the next run.
 pub(crate) fn force_exit() -> ! {
@@ -211,9 +267,55 @@ pub(crate) fn force_exit() -> ! {
     std::process::exit(1);
 }
 
-/// One close question at a time; the owner window is disabled while it is
+/// One close/cancel question at a time; the owner window is disabled while it is
 /// open, this only covers requests that arrive through other paths.
 static CLOSE_PROMPT_OPEN: AtomicBool = AtomicBool::new(false);
+
+struct ClosePromptGuard;
+
+impl ClosePromptGuard {
+    fn try_acquire() -> Option<Self> {
+        if CLOSE_PROMPT_OPEN.swap(true, Ordering::SeqCst) {
+            None
+        } else {
+            Some(Self)
+        }
+    }
+}
+
+impl Drop for ClosePromptGuard {
+    fn drop(&mut self) {
+        CLOSE_PROMPT_OPEN.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Confirm cancelling a running session from the in-page Cancel button via a
+/// native TaskDialog. Shares the prompt guard with `request_close` so only one
+/// confirmation dialog can be open at a time, and honours `CancelState` if the
+/// session enters commit while the dialog is open.
+pub(crate) async fn confirm_cancel(ctx: &HostCtx, handle: &HostHandle) -> bool {
+    let gui = ctx.gui.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let Some(gui) = gui.filter(|gui| {
+        gui.running.load(Ordering::SeqCst) && gui.cancel_state() == CancelState::Available
+    }) else {
+        return false;
+    };
+    let Some(_guard) = ClosePromptGuard::try_acquire() else {
+        return false;
+    };
+    let parent = handle.parent();
+    let confirmed =
+        tokio::task::spawn_blocking(move || confirm_close(CloseAction::Cancel, parent.hwnd()))
+            .await
+            .unwrap_or(false);
+    drop(_guard);
+    if !confirmed || !gui.running.load(Ordering::SeqCst) {
+        return false;
+    }
+    gui.cancel_running();
+    gui.emit(handle);
+    true
+}
 
 /// The user asked to close the window (title bar, Alt+F4, taskbar, the page's
 /// close button). Without a running session the window closes. Otherwise the
@@ -225,17 +327,18 @@ pub(crate) fn request_close(ctx: &HostCtx, handle: &HostHandle) {
         handle.close();
         return;
     };
-    if CLOSE_PROMPT_OPEN.swap(true, Ordering::SeqCst) {
+    let Some(guard) = ClosePromptGuard::try_acquire() else {
         return;
-    }
+    };
     let handle = handle.clone();
     tokio::spawn(async move {
+        let _guard = guard;
         let action = CloseAction::for_cancel_state(gui.cancel_state());
         let parent = handle.parent();
         let confirmed = tokio::task::spawn_blocking(move || confirm_close(action, parent.hwnd()))
             .await
             .unwrap_or(false);
-        CLOSE_PROMPT_OPEN.store(false, Ordering::SeqCst);
+        drop(_guard);
         if !confirmed {
             return;
         }

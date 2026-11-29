@@ -1,13 +1,20 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useState } from 'preact/hooks';
+import { invoke } from '../host';
 import { formatSize, t } from '../i18n';
-import { intent, type Progress, type UiState } from '../state';
-import { Dialog } from '../ui/Dialog';
+import { type Progress, type UiState } from '../state';
 import { CircleSuccess } from '../ui/icons';
 import { Spinner } from '../ui/Spinner';
 
 function counter(value: { done: number; total: number | null }, bytes: boolean): string {
   const fmt = bytes ? formatSize : String;
   return value.total === null ? fmt(value.done) : `${fmt(value.done)} / ${fmt(value.total)}`;
+}
+
+// Merged groups already arrive as ", "-joined basenames from the host; single
+// files carry relative paths whose basename is shown in the active list.
+function displayFileName(name: string): string {
+  if (name.includes(', ')) return name;
+  return name.split(/[\\/]/).pop() ?? name;
 }
 
 // The step label already says what these stages do; their counter takes the
@@ -25,28 +32,8 @@ function statusLines(progress: Progress, stat: string | null): string[] {
   return stat !== null && progress.summary?.unit === 'bytes' ? [status, stat] : [status];
 }
 
-function CancelConfirm({ onYes, onNo }: { onYes: () => void; onNo: () => void }) {
-  return (
-    <Dialog
-      title={<div class="title">{t('running.cancel_title')}</div>}
-      desc={<div class="desc">{t('running.cancel_message')}</div>}
-      footer={
-        <>
-          <button class="btn btn-install btn-install-2rd neutral" onClick={onYes}>
-            {t('running.cancel_yes')}
-          </button>
-          <button class="btn btn-install" onClick={onNo}>
-            {t('running.cancel_no')}
-          </button>
-        </>
-      }
-    />
-  );
-}
-
 export function Running({ ui, progress }: { ui: UiState; progress: Progress }) {
   const [sending, setSending] = useState(false);
-  const [confirming, setConfirming] = useState(false);
   const mirrorc = ui.options.source_uri.startsWith('mirrorc://');
   const prefix = mirrorc ? 'step.mirrorc.' : 'step.default.';
   // The step titles describe the install pipeline; uninstall only has a status line.
@@ -58,18 +45,17 @@ export function Running({ ui, progress }: { ui: UiState; progress: Progress }) {
   const lines = statusLines(progress, stat);
   const canCancel = progress.cancel === 'available' && !sending;
 
-  // The swap may start while the confirmation is open; there is nothing left to cancel.
-  useEffect(() => {
-    if (!canCancel) setConfirming(false);
-  }, [canCancel]);
-
   return (
     <div class="progress">
       {ui.mode !== 'uninstall' ? (
         <button
           class="btn btn-install neutral"
           disabled={!canCancel}
-          onClick={() => setConfirming(true)}
+          onClick={() => {
+            if (!canCancel) return;
+            setSending(true);
+            void invoke('confirm_cancel').finally(() => setSending(false));
+          }}
         >
           {t('dialog.cancel')}
         </button>
@@ -98,7 +84,7 @@ export function Running({ ui, progress }: { ui: UiState; progress: Progress }) {
           <div class="active-files">
             {progress.files.map((file) => (
               <div class="active-file" key={file.id} title={file.name}>
-                <span class="active-file-name">{file.name.split(/[\\/]/).pop()}</span>
+                <span class="active-file-name">{displayFileName(file.name)}</span>
                 <span>{`${formatSize(file.done)}/${formatSize(file.total)}`}</span>
               </div>
             ))}
@@ -108,16 +94,6 @@ export function Running({ ui, progress }: { ui: UiState; progress: Progress }) {
       <div class={`progress-bar ${progress.percent === null ? 'indeterminate' : ''}`}
         role="progressbar" aria-valuenow={progress.percent ?? undefined}
         style={progress.percent === null ? undefined : { width: `${progress.percent}%` }} />
-      {confirming ? (
-        <CancelConfirm
-          onYes={() => {
-            setConfirming(false);
-            setSending(true);
-            void intent({ kind: 'cancel' }).finally(() => setSending(false));
-          }}
-          onNo={() => setConfirming(false)}
-        />
-      ) : null}
     </div>
   );
 }

@@ -1990,8 +1990,34 @@ struct FileProg {
     network_pending: bool,
 }
 
+enum TaskEntry {
+    Single(usize),
+    Merged(std::ops::Range<usize>),
+}
+
+const MERGED_NAME_LIMIT: usize = 12;
+
+fn file_basename(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+fn format_merged_names(files: &[FileProg]) -> String {
+    let mut out = String::new();
+    for (i, f) in files.iter().take(MERGED_NAME_LIMIT).enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(file_basename(&f.name));
+    }
+    if files.len() > MERGED_NAME_LIMIT {
+        out.push_str(", ...");
+    }
+    out
+}
+
 struct DownloadProg {
     files: Vec<FileProg>,
+    entries: Vec<TaskEntry>,
     processed: u64,
     network_bytes: u64,
     processing_rate: super::rate::Rate,
@@ -2001,8 +2027,10 @@ struct DownloadProg {
 impl DownloadProg {
     fn from_tasks(tasks: &[InstallTask]) -> Self {
         let mut files = Vec::new();
+        let mut entries = Vec::new();
         for task in tasks {
             let network = !is_local_task(task);
+            let start = files.len();
             let mut push = |item: &FileMeta, size| {
                 files.push(FileProg {
                     name: item.file_name.clone(),
@@ -2013,19 +2041,28 @@ impl DownloadProg {
                 })
             };
             match task {
-                InstallTask::Single(plan) => push(&plan.item, plan.item.size),
-                InstallTask::Merged { files, .. } => {
-                    for file in files {
+                InstallTask::Single(plan) => {
+                    push(&plan.item, plan.item.size);
+                    entries.push(TaskEntry::Single(start));
+                }
+                InstallTask::Merged {
+                    files: group_files, ..
+                } => {
+                    for file in group_files {
                         push(
                             &file.item,
                             file.patch.as_ref().map_or(file.item.size, |p| p.size),
                         );
+                    }
+                    if files.len() > start {
+                        entries.push(TaskEntry::Merged(start..files.len()));
                     }
                 }
             }
         }
         Self {
             files,
+            entries,
             processed: 0,
             network_bytes: 0,
             processing_rate: super::rate::Rate::new(Instant::now()),
@@ -2034,7 +2071,7 @@ impl DownloadProg {
     }
     fn render(&mut self) -> UiProgress {
         let total: u64 = self.files.iter().map(|f| f.size).sum();
-        let done: u64 = self.files.iter().map(|f| f.downloaded).sum();
+        let done: u64 = self.files.iter().map(|f| f.downloaded.min(f.size)).sum();
         let mut progress = UiProgress::new(
             ProgressStage::ProcessFiles,
             Some(2),
@@ -2060,15 +2097,33 @@ impl DownloadProg {
             None
         };
         progress.files = self
-            .files
+            .entries
             .iter()
-            .enumerate()
-            .filter(|(_, f)| f.running)
-            .map(|(id, f)| FileProgress {
-                id: id as u32,
-                name: f.name.clone(),
-                done: f.downloaded,
-                total: f.size,
+            .filter_map(|entry| match entry {
+                TaskEntry::Single(id) => {
+                    let f = &self.files[*id];
+                    f.running.then(|| FileProgress {
+                        id: *id as u32,
+                        name: f.name.clone(),
+                        done: f.downloaded.min(f.size),
+                        total: f.size,
+                    })
+                }
+                TaskEntry::Merged(ids) => {
+                    let members = &self.files[ids.clone()];
+                    if !members.iter().any(|f| f.running) {
+                        return None;
+                    }
+                    let group_total: u64 = members.iter().map(|f| f.size).sum();
+                    let group_done: u64 =
+                        members.iter().map(|f| f.downloaded.min(f.size)).sum();
+                    Some(FileProgress {
+                        id: ids.start as u32,
+                        name: format_merged_names(members),
+                        done: group_done,
+                        total: group_total,
+                    })
+                }
             })
             .collect();
         progress
@@ -4264,6 +4319,137 @@ mod tests {
         reporter.finish();
         assert!(prog.lock().unwrap().render().files.is_empty());
         assert_eq!(prog.lock().unwrap().processed, 110);
+    }
+
+    #[test]
+    fn merged_progress_aggregates_into_one_comma_entry_without_double_counting() {
+        let make_pos = |name: &str, size: u64, offset: usize| FilePos {
+            item: FileMeta {
+                size,
+                ..meta(name, "h")
+            },
+            offset,
+            size: size as usize,
+            patch: None,
+        };
+        let tasks = vec![
+            InstallTask::Single(Box::new(FilePlan {
+                item: FileMeta {
+                    size: 1000,
+                    ..meta("dir/main.exe", "h0")
+                },
+                source: FileSource::Whole,
+            })),
+            InstallTask::Merged {
+                files: vec![
+                    make_pos("assets/ui/a.png", 300, 0),
+                    make_pos("assets\\cfg\\b.json", 500, 300),
+                    make_pos("c.webp", 200, 800),
+                ],
+                range: "0-999".into(),
+                start: 0,
+                download_size: 1000,
+            },
+        ];
+        let prog = Arc::new(Mutex::new(DownloadProg::from_tasks(&tasks)));
+        let single_handle = ProgressHandle {
+            inner: prog.clone(),
+            ids: vec![0],
+            job: crate::ipc::download::Job {
+                session: "test".into(),
+                large: true,
+            },
+        };
+        let merged_handle = ProgressHandle {
+            inner: prog.clone(),
+            ids: vec![1, 2, 3],
+            job: crate::ipc::download::Job {
+                session: "test".into(),
+                large: false,
+            },
+        };
+        let single_cb = single_handle.callback();
+        let merged_cb = merged_handle.callback();
+
+        // Single file finishes first; only the merged group remains active.
+        let single_rep = crate::ipc::file_progress::Reporter::new(1000, single_cb);
+        single_rep.segment();
+        single_rep.bytes(1000);
+        single_rep.finish();
+
+        let make_merged_rep = |idx: u32, total: u64| {
+            let cb = merged_cb.clone();
+            crate::ipc::file_progress::Reporter::new(
+                total,
+                progress_notify(move |p| match p {
+                    Progress::File(mut f) => {
+                        f.index = idx;
+                        cb(Progress::File(f));
+                    }
+                    other => cb(other),
+                }),
+            )
+        };
+        let rep0 = make_merged_rep(0, 300);
+        let rep1 = make_merged_rep(1, 500);
+        let rep2 = make_merged_rep(2, 200);
+
+        // Opening segment activates the merged group at 0/1000.
+        rep0.segment();
+        {
+            let view = prog.lock().unwrap().render();
+            assert_eq!(view.files.len(), 1);
+            assert_eq!(view.files[0].name, "a.png, b.json, c.webp");
+            assert_eq!((view.files[0].done, view.files[0].total), (0, 1000));
+            let sum = view.summary.unwrap();
+            assert_eq!((sum.done, sum.total), (1000, Some(2000)));
+        }
+
+        // Streaming advances chunk 0 and starts chunk 1 simultaneously; still 1 aggregated entry.
+        rep0.bytes(300);
+        rep1.segment();
+        rep1.bytes(250);
+        {
+            let view = prog.lock().unwrap().render();
+            assert_eq!(view.files.len(), 1);
+            assert_eq!((view.files[0].done, view.files[0].total), (550, 1000));
+            let sum = view.summary.unwrap();
+            assert_eq!((sum.done, sum.total), (1550, Some(2000)));
+        }
+
+        // Complete all members: summary.done == summary.total and active list clears.
+        rep0.finish();
+        rep1.bytes(500);
+        rep1.finish();
+        rep2.segment();
+        rep2.bytes(200);
+        rep2.finish();
+        {
+            let mut g = prog.lock().unwrap();
+            assert_eq!(g.processed, 2000);
+            let view = g.render();
+            assert!(view.files.is_empty());
+            let sum = view.summary.unwrap();
+            assert_eq!((sum.done, sum.total), (2000, Some(2000)));
+        }
+    }
+
+    #[test]
+    fn merged_name_list_truncates_after_limit() {
+        let files: Vec<FileProg> = (1..=15)
+            .map(|i| FileProg {
+                name: format!("sub/f{i}.bin"),
+                size: 10,
+                downloaded: 0,
+                running: true,
+                network_pending: true,
+            })
+            .collect();
+        let name = format_merged_names(&files);
+        assert_eq!(
+            name,
+            "f1.bin, f2.bin, f3.bin, f4.bin, f5.bin, f6.bin, f7.bin, f8.bin, f9.bin, f10.bin, f11.bin, f12.bin, ..."
+        );
     }
 
     /// Every range the executor asks for, on the first try and on the retries

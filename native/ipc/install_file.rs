@@ -812,7 +812,8 @@ pub async fn ipc_install_file(
 }
 
 /// One member of a merged request, written from its slice of the shared
-/// response.
+/// response. Streaming reads already drove `reporter` from `0` to `work_total`;
+/// this writes and verifies the buffer and marks the member finished on commit.
 fn install_chunk(
     args: &InstallFileArgs,
     mut input: SyncInput,
@@ -820,19 +821,20 @@ fn install_chunk(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<usize> {
     let target = PathBuf::from(&args.target);
+    let noop = Reporter::new(0, crate::ipc::progress_noop());
     match &args.mode {
         InstallFileMode::Direct(..) => {
-            reporter.segment();
-            let written = write_direct(&mut *input, args, &target, reporter, cancelled)?;
+            let written = write_direct(&mut *input, args, &target, &noop, cancelled)?;
+            reporter.bytes(written);
             reporter.finish();
             Ok(written)
         }
         InstallFileMode::Patch { diff_size, .. } => {
-            reporter.segment();
             let (mut old, old_size) = open_old(args)?;
             write_patched(
-                &mut old, old_size, input, *diff_size, args, &target, reporter, cancelled,
+                &mut old, old_size, input, *diff_size, args, &target, &noop, cancelled,
             )?;
+            reporter.bytes(*diff_size);
             reporter.finish();
             Ok(*diff_size)
         }
@@ -853,12 +855,153 @@ fn chunk_span(args: &InstallFileArgs) -> (usize, usize) {
 
 #[derive(Debug, Clone)]
 struct ChunkWithPosition {
+    orig_index: usize,
     position: usize,
     args: InstallFileArgs,
 }
 
 /// Members written while the shared response keeps being read.
 const CHUNKS_IN_FLIGHT: usize = 4;
+
+/// Minimum scaled progress advance before emitting an intermediate streaming
+/// snapshot when the time throttle has not elapsed yet.
+const MERGED_PROGRESS_BYTES: u64 = 16 * 1024;
+const MERGED_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+fn build_chunk_reporters(chunks: &[ChunkWithPosition], notify: &ProgressNotify) -> Vec<Reporter> {
+    chunks
+        .iter()
+        .map(|chunk| {
+            let notify = notify.clone();
+            let orig_index = chunk.orig_index as u32;
+            let chunk_notify = progress_notify(move |p| match p {
+                Progress::File(mut file) => {
+                    file.index = orig_index;
+                    notify(Progress::File(file));
+                }
+                p => notify(p),
+            });
+            Reporter::new(work_total(&chunk.args), chunk_notify)
+        })
+        .collect()
+}
+
+async fn read_chunk_with_progress<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    wire_len: usize,
+    work_total: u64,
+    reporter: &Reporter,
+) -> anyhow::Result<Vec<u8>> {
+    let mut buffer = vec![0u8; wire_len];
+    let mut read = 0usize;
+    let mut last_reported = 0u64;
+    let mut last_emit = std::time::Instant::now();
+    while read < wire_len {
+        let n = reader.read(&mut buffer[read..]).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected eof while reading merged chunk",
+            )
+            .into());
+        }
+        read += n;
+        let scaled = ((read as u128 * work_total as u128) / (wire_len as u128)) as u64;
+        if scaled > last_reported
+            && (read == wire_len
+                || scaled - last_reported >= MERGED_PROGRESS_BYTES
+                || last_emit.elapsed() >= MERGED_PROGRESS_INTERVAL)
+        {
+            reporter.bytes(scaled as usize);
+            last_reported = scaled;
+            last_emit = std::time::Instant::now();
+        }
+    }
+    if last_reported < work_total {
+        reporter.bytes(work_total as usize);
+    }
+    Ok(buffer)
+}
+
+async fn run_multichunk_stream<R: tokio::io::AsyncRead + Unpin>(
+    chunks: &[ChunkWithPosition],
+    reporters: Vec<Reporter>,
+    mut reader: R,
+    insight: &InsightHandle,
+) -> TAResult<Vec<Result<usize, IpcError>>> {
+    let chunk_error = |err: anyhow::Error| IpcError::from_ta(&fail_with_insight(err, insight));
+
+    #[allow(clippy::result_large_err)] // IpcError carries InsightItem across the pipe
+    let mut results: Vec<Option<Result<usize, IpcError>>> = vec![None; chunks.len()];
+    let mut writing: VecDeque<(usize, tokio::task::JoinHandle<Result<usize>>)> = VecDeque::new();
+    #[allow(clippy::result_large_err)] // IpcError carries InsightItem across the pipe
+    let joined = |job: Result<Result<usize>, tokio::task::JoinError>| {
+        job.context("INSTALL_THREAD_ERR")
+            .and_then(|r| r)
+            .map_err(chunk_error)
+    };
+    let mut position = 0usize;
+    for (index, (chunk, reporter)) in chunks.iter().zip(reporters).enumerate() {
+        // Chunk 0 already emitted its opening segment before opening the stream
+        // so the merged group shows up immediately; subsequent chunks announce
+        // themselves before any gap skip or network read.
+        if index > 0 {
+            reporter.segment();
+        }
+        let wire_len = chunk_span(&chunk.args).1;
+        let total = work_total(&chunk.args);
+        let input: anyhow::Result<Vec<u8>> = async {
+            // the stream fails a body shorter than the range, so these reads
+            // end with all the bytes or with a network error
+            if chunk.position > position {
+                let skip = (chunk.position - position) as u64;
+                tokio::io::copy(&mut (&mut reader).take(skip), &mut tokio::io::sink()).await?;
+            }
+            read_chunk_with_progress(&mut reader, wire_len, total, &reporter).await
+        }
+        .await;
+        let buffer = match input {
+            Ok(buffer) => buffer,
+            Err(err) => {
+                if index == 0 {
+                    return Err(fail_with_insight(err, insight));
+                }
+                for (orig_index, job) in writing.drain(..) {
+                    results[orig_index] = Some(joined(job.await));
+                }
+                let error = chunk_error(err);
+                for rest in &chunks[index..] {
+                    results[rest.orig_index] = Some(Err(error.clone()));
+                }
+                break;
+            }
+        };
+        position = chunk.position + buffer.len();
+        let decompress = !chunk.args.mode.primary().skips_decompress();
+        let job_args = chunk.args.clone();
+        if writing.len() >= CHUNKS_IN_FLIGHT {
+            if let Some((orig_index, job)) = writing.pop_front() {
+                results[orig_index] = Some(joined(job.await));
+            }
+        }
+        writing.push_back((
+            chunk.orig_index,
+            spawn_job(PathBuf::from(&job_args.target), move |cancelled| {
+                let input = owned_input(buffer, decompress)?;
+                install_chunk(&job_args, input, &reporter, cancelled)
+            }),
+        ));
+    }
+    for (orig_index, job) in writing.drain(..) {
+        results[orig_index] = Some(joined(job.await));
+    }
+    #[allow(clippy::result_large_err)] // IpcError carries InsightItem across the pipe
+    let results = results
+        .into_iter()
+        .map(|slot| slot.expect("every merged chunk produces a result"))
+        .collect();
+    Ok(results)
+}
 
 pub async fn ipc_install_multichunk_stream(
     args: InstallMultiStreamArgs,
@@ -873,90 +1016,28 @@ pub async fn ipc_install_multichunk_stream(
     let mut chunks = args
         .chunks
         .into_iter()
-        .map(|args| {
+        .enumerate()
+        .map(|(orig_index, args)| {
             let position = chunk_span(&args)
                 .0
                 .checked_sub(start)
                 .ok_or_else(|| anyhow::anyhow!("merged member before range start"))?;
-            Ok(ChunkWithPosition { position, args })
+            Ok(ChunkWithPosition {
+                orig_index,
+                position,
+                args,
+            })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     chunks.sort_by_key(|chunk| chunk.position);
-    let (mut reader, _, insight_handle) =
+    let reporters = build_chunk_reporters(&chunks, &notify);
+    if let Some(first) = reporters.first() {
+        first.segment();
+    }
+    let (reader, _, insight_handle) =
         create_resolved_stream(start, end - start + 1, Some(&args.range)).await?;
     let insight = Some(insight_handle.clone());
-    let chunk_error = |err: anyhow::Error| IpcError::from_ta(&fail_with_insight(err, &insight));
-
-    #[allow(clippy::result_large_err)] // IpcError carries InsightItem across the pipe
-    let mut results: Vec<Result<usize, IpcError>> = Vec::new();
-    // members are written in order of their position, so awaiting the oldest
-    // job first keeps `results` in member order
-    let mut writing: VecDeque<tokio::task::JoinHandle<Result<usize>>> = VecDeque::new();
-    #[allow(clippy::result_large_err)] // IpcError carries InsightItem across the pipe
-    let joined = |job: Result<Result<usize>, tokio::task::JoinError>| {
-        job.context("INSTALL_THREAD_ERR")
-            .and_then(|r| r)
-            .map_err(chunk_error)
-    };
-    let mut position = 0;
-    for (index, chunk) in chunks.iter().enumerate() {
-        let input: anyhow::Result<Vec<u8>> = async {
-            // the stream fails a body shorter than the range, so these reads
-            // end with all the bytes or with a network error
-            if chunk.position > position {
-                let skip = (chunk.position - position) as u64;
-                tokio::io::copy(&mut (&mut reader).take(skip), &mut tokio::io::sink()).await?;
-            }
-            let mut buffer = vec![0; chunk_span(&chunk.args).1];
-            reader.read_exact(&mut buffer).await?;
-            Ok(buffer)
-        }
-        .await;
-        let buffer = match input {
-            Ok(buffer) => buffer,
-            Err(err) => {
-                if index == 0 {
-                    return Err(fail_with_insight(err, &insight));
-                }
-                for job in writing.drain(..) {
-                    results.push(joined(job.await));
-                }
-                let error = chunk_error(err);
-                #[allow(clippy::result_large_err)] // IpcError carries InsightItem across the pipe
-                results.extend((index..chunks.len()).map(|_| Err(error.clone())));
-                break;
-            }
-        };
-        position = chunk.position + buffer.len();
-        let chunk_notify = {
-            let notify = notify.clone();
-            progress_notify(move |p| match p {
-                Progress::File(mut file) => {
-                    file.index = index as u32;
-                    notify(Progress::File(file));
-                }
-                p => notify(p),
-            })
-        };
-        let decompress = !chunk.args.mode.primary().skips_decompress();
-        let job_args = chunk.args.clone();
-        if writing.len() >= CHUNKS_IN_FLIGHT {
-            if let Some(job) = writing.pop_front() {
-                results.push(joined(job.await));
-            }
-        }
-        writing.push_back(spawn_job(
-            PathBuf::from(&job_args.target),
-            move |cancelled| {
-                let reporter = Reporter::new(work_total(&job_args), chunk_notify);
-                let input = owned_input(buffer, decompress)?;
-                install_chunk(&job_args, input, &reporter, cancelled)
-            },
-        ));
-    }
-    for job in writing.drain(..) {
-        results.push(joined(job.await));
-    }
+    let results = run_multichunk_stream(&chunks, reporters, reader, &insight).await?;
     let insight = insight_handle.lock().unwrap().clone();
     Ok(MultichunkResult { results, insight })
 }
@@ -1389,6 +1470,135 @@ mod tests {
             err.insight.and_then(|i| i.error).as_deref(),
             Some("NET_SHORT_BODY")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn multichunk_stream_reports_streaming_progress_and_preserves_original_indices() {
+        use tokio::io::AsyncWriteExt;
+
+        let dir = temp_dir();
+        // Two chunks with incompressible data whose input order is reversed relative to stream position.
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random_bytes = |len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed as u8
+                })
+                .collect()
+        };
+        let data_first = random_bytes(64 * 1024);
+        let data_second = random_bytes(48 * 1024);
+        let packed_first = zstd::encode_all(&data_first[..], 3).unwrap();
+        let packed_second = zstd::encode_all(&data_second[..], 3).unwrap();
+        let gap = vec![0xAAu8; 64];
+
+        let target_a = dir.join("later_in_stream.bin");
+        let target_b = dir.join("earlier_in_stream.bin");
+        let pos_b = 100usize;
+        let pos_a = pos_b + packed_first.len() + gap.len();
+
+        let make_args = |target: &Path, data: &[u8], offset: usize, wire_len: usize| InstallFileArgs {
+            mode: InstallFileMode::Direct(InstallFileSource::Sliced {
+                parts: vec![(offset as u64, wire_len as u64)],
+                skip_decompress: false,
+            }),
+            ..args_for(target, data)
+        };
+
+        // orig_index 0 is at pos_a (later in stream), orig_index 1 is at pos_b (earlier in stream)
+        let mut chunks = vec![
+            ChunkWithPosition {
+                orig_index: 0,
+                position: pos_a - pos_b,
+                args: make_args(&target_a, &data_second, pos_a, packed_second.len()),
+            },
+            ChunkWithPosition {
+                orig_index: 1,
+                position: 0,
+                args: make_args(&target_b, &data_first, pos_b, packed_first.len()),
+            },
+        ];
+        chunks.sort_by_key(|c| c.position);
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let notify = {
+            let log = log.clone();
+            progress_notify(move |p| log.lock().unwrap().push(p))
+        };
+        let reporters = build_chunk_reporters(&chunks, &notify);
+        reporters[0].segment();
+
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        let feed_first = packed_first.clone();
+        let feed_second = packed_second.clone();
+        let producer = tokio::spawn(async move {
+            // Drip-feed in 4 KiB pieces so multiple intermediate streaming snapshots are emitted.
+            for piece in feed_first.chunks(4096) {
+                writer.write_all(piece).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+            writer.write_all(&gap).await.unwrap();
+            for piece in feed_second.chunks(4096) {
+                writer.write_all(piece).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+            writer.shutdown().await.unwrap();
+        });
+
+        let results = run_multichunk_stream(&chunks, reporters, reader, &None)
+            .await
+            .unwrap();
+        producer.await.unwrap();
+
+        // Results must stay in original caller order: [0] = data_second, [1] = data_first.
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].as_ref().copied().unwrap(), data_second.len());
+        assert_eq!(results[1].as_ref().copied().unwrap(), data_first.len());
+        assert_eq!(std::fs::read(&target_a).unwrap(), data_second);
+        assert_eq!(std::fs::read(&target_b).unwrap(), data_first);
+
+        let snaps: Vec<_> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|p| match p {
+                Progress::File(f) => Some(f.clone()),
+                _ => None,
+            })
+            .collect();
+
+        // Streamed chunk at position 0 had orig_index == 1 and emitted intermediate progress < total.
+        let idx1: Vec<_> = snaps.iter().filter(|f| f.index == 1).collect();
+        let idx0: Vec<_> = snaps.iter().filter(|f| f.index == 0).collect();
+        assert!(
+            idx1.iter()
+                .any(|f| !f.finished && f.completed > 0 && f.completed < data_first.len() as u64),
+            "expected intermediate streaming snapshot for chunk orig_index=1, got {idx1:?}"
+        );
+        for (series, expected_total) in [
+            (&idx1, data_first.len() as u64),
+            (&idx0, data_second.len() as u64),
+        ] {
+            let mut prev = 0u64;
+            for f in series {
+                assert!(f.completed >= prev, "progress regressed: {f:?}");
+                assert!(
+                    f.completed <= expected_total,
+                    "progress exceeded work_total: {f:?}"
+                );
+                assert_eq!(f.work_total, expected_total);
+                prev = f.completed;
+            }
+            let last = series.last().unwrap();
+            assert!(last.finished);
+            assert_eq!(last.completed, expected_total);
+            assert_eq!(last.processed, expected_total);
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

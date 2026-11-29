@@ -286,6 +286,7 @@ async fn dispatch(
             super::request_close(ctx, handle);
             ok(())
         }
+        "confirm_cancel" => ok(super::confirm_cancel(ctx, handle).await),
         "window_minimize" => {
             handle.send(UiAction::Minimize);
             ok(())

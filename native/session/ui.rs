@@ -185,32 +185,6 @@ pub async fn send_ev_insight(url: &str, event: &str, data: Option<Value>) {
     }
 }
 
-#[derive(Default)]
-pub struct PromptHub {
-    pending: Mutex<HashMap<String, oneshot::Sender<bool>>>,
-}
-
-impl PromptHub {
-    pub async fn register(&self, id: String) -> oneshot::Receiver<bool> {
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
-        rx
-    }
-
-    pub async fn wait(&self, id: String) -> bool {
-        self.register(id).await.await.unwrap_or(false)
-    }
-
-    pub async fn answer(&self, id: &str, accept: bool) -> bool {
-        if let Some(tx) = self.pending.lock().await.remove(id) {
-            let _ = tx.send(accept);
-            true
-        } else {
-            false
-        }
-    }
-}
-
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PluginAnswer {
     pub id: String,
@@ -308,7 +282,6 @@ impl PluginHost for GuiPluginHost {
 
 pub struct GuiUi {
     window: HostHandle,
-    hub: Arc<PromptHub>,
     plugins: Arc<PluginHub>,
     auto_answer: bool,
     session: Arc<std::sync::Mutex<crate::session::state::UiSession>>,
@@ -318,7 +291,6 @@ pub struct GuiUi {
 impl GuiUi {
     pub fn new(
         window: HostHandle,
-        hub: Arc<PromptHub>,
         plugins: Arc<PluginHub>,
         auto_answer: bool,
         session: Arc<std::sync::Mutex<crate::session::state::UiSession>>,
@@ -326,7 +298,6 @@ impl GuiUi {
     ) -> Self {
         Self {
             window,
-            hub,
             plugins,
             auto_answer,
             session,
@@ -338,8 +309,7 @@ impl GuiUi {
 #[async_trait]
 impl SessionUi for GuiUi {
     /// The GUI session object stays authoritative (it is what `window_show`
-    /// re-emits and what `confirm` decorates with `pending`), so only `phase`
-    /// is taken from the running session's copy.
+    /// re-emits), so only `phase` is taken from the running session's copy.
     fn state(&self, state: &UiState) {
         let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
         sess.state.phase = state.phase.clone();
@@ -363,27 +333,11 @@ impl SessionUi for GuiUi {
         true
     }
 
-    async fn confirm(&self, mut prompt: Prompt) -> bool {
+    async fn confirm(&self, prompt: Prompt) -> bool {
         if self.auto_answer {
             return true;
         }
-        if prompt.id.is_empty() {
-            prompt.id = uuid::Uuid::new_v4().to_string();
-        }
-        let id = prompt.id.clone();
-        let rx = self.hub.register(id.clone()).await;
-        {
-            let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
-            sess.state.pending = Some(prompt);
-            self.window.emit("ui-state", &sess.state);
-        }
-        let ok = rx.await.unwrap_or(false);
-        {
-            let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
-            sess.state.pending = None;
-            self.window.emit("ui-state", &sess.state);
-        }
-        ok
+        crate::host::confirm_prompt(&prompt, self.window.parent()).await
     }
 
     fn notify(&self, coded: &Coded) {
