@@ -85,10 +85,12 @@ export function Ready({
           <span> {destLabel} </span>
         </span>
         {uninstall ? (
-          <a>{ui.options.install_path}</a>
+          <span class="path-link path-readonly" title={ui.options.install_path}>
+            <span class="path-text">{ui.options.install_path}</span>
+          </span>
         ) : (
-          <a onClick={() => void pickPath()} title={t('ready.change_path')}>
-            {ui.options.install_path}
+          <a class="path-link" onClick={() => void pickPath()} title={t('ready.change_path')}>
+            <span class="path-text">{ui.options.install_path}</span>
             <IconEdit />
           </a>
         )}

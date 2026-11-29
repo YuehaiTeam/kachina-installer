@@ -4,7 +4,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use async_trait::async_trait;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{GetDesktopWindow, IDOK};
+use windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
 
 use crate::cli::arg::InstallArgs;
 use crate::host::{confirm_close, force_exit, CloseAction, HwndParent};
@@ -29,9 +29,9 @@ use crate::utils::code::{
 };
 use crate::utils::i18n;
 use crate::utils::taskdialog::{
-    prompt_text, show_error, show_error_coded, show_ready, task_dialog, CommandLink, ErrorDialog,
-    ProgressDialog, ProgressHwnd, ReadySpec, TaskDialogRequest, ID_ADVANCED, ID_CHANGE_PATH,
-    ID_CLOSE, ID_INSTALL, ID_LAUNCH, ID_RADIO_BASE,
+    prompt_text, show_error, show_error_coded, show_ready, CommandLink, ErrorDialog,
+    ProgressDialog, ProgressHwnd, ReadySpec, ID_ADVANCED, ID_CHANGE_PATH, ID_CLOSE, ID_INSTALL,
+    ID_LAUNCH, ID_RADIO_BASE,
 };
 
 #[allow(clippy::large_enum_variant)] // returned once; Web is not stored in a collection
@@ -762,33 +762,7 @@ impl SessionUi for NativeUi {
     }
 
     async fn confirm(&self, prompt: Prompt) -> bool {
-        let (title, message) = prompt_copy(&prompt);
-        let parent = self.parent();
-        let ok = i18n::t("dialog.ok", &[]);
-        let cancel = i18n::t("dialog.cancel", &[]);
-        tokio::task::spawn_blocking(move || {
-            task_dialog(
-                TaskDialogRequest {
-                    title,
-                    content: message,
-                    expanded: None,
-                    footer: None,
-                    buttons: vec![
-                        CommandLink {
-                            id: IDOK.0,
-                            text: ok,
-                        },
-                        CommandLink {
-                            id: ID_CLOSE,
-                            text: cancel,
-                        },
-                    ],
-                },
-                parent.hwnd(),
-            ) == IDOK.0
-        })
-        .await
-        .unwrap_or(false)
+        crate::host::confirm_prompt(&prompt, self.parent()).await
     }
 
     fn notify(&self, coded: &Coded) {
@@ -833,30 +807,6 @@ fn progress_current(p: &Progress, cancelling: bool) -> String {
         }
     }
     text
-}
-
-/// Title and message of `prompt`. Copy that names the items in its sentence
-/// (`{items}`) gets them there; otherwise they follow as a list, one per line.
-fn prompt_copy(prompt: &Prompt) -> (String, String) {
-    let items = prompt.items.join("\n");
-    let mut owned: Vec<(String, String)> = vec![("items".into(), items.clone())];
-    for (k, v) in &prompt.params {
-        owned.push(((*k).to_string(), v.clone()));
-    }
-    let params: Vec<(&str, &str)> = owned
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    let message_key = format!("prompt.{}.message", prompt.kind);
-    let mut message = i18n::t(&message_key, &params);
-    if !items.is_empty() && !i18n::t(&message_key, &[]).contains("{items}") {
-        message.push_str("\n\n");
-        message.push_str(&items);
-    }
-    (
-        i18n::t(&format!("prompt.{}.title", prompt.kind), &params),
-        message,
-    )
 }
 
 /// The progress dialog, first content line and line count the content was

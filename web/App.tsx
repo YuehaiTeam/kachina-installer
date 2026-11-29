@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'preact/hooks';
 import { invoke, listen } from './host';
-import { ready as i18nReady, t } from './i18n';
+import { ready as i18nReady } from './i18n';
 import {
   errorDialogArgs,
   intent,
@@ -18,53 +18,10 @@ import { Failed } from './screens/Failed';
 import { SourcePanel } from './panels/SourcePanel';
 import { CdkPanel } from './panels/CdkPanel';
 import { registerPluginBridge } from './plugin-host';
-import { Dialog } from './ui/Dialog';
 import { IconClose, IconMinimize, WizardArt } from './ui/icons';
 import { Spinner } from './ui/Spinner';
 
 type Panel = 'source' | 'cdk' | null;
-
-function PromptModal({ ui }: { ui: UiState }) {
-  const prompt = ui.pending;
-  if (!prompt) return null;
-  const title = t(`prompt.${prompt.kind}.title`, prompt.params);
-  // copy that names the items in its sentence gets no separate list
-  const listed = !t(`prompt.${prompt.kind}.message`).includes('{items}');
-  const message = t(`prompt.${prompt.kind}.message`, {
-    ...prompt.params,
-    items: prompt.items.join('\n'),
-  });
-  return (
-    <Dialog
-      title={<div class="title">{title}</div>}
-      desc={<div class="desc">{message}</div>}
-      footer={
-        <>
-          <button
-            class="btn btn-install btn-install-2rd neutral"
-            onClick={() => void intent({ kind: 'answer', id: prompt.id, ok: false })}
-          >
-            {t('dialog.cancel')}
-          </button>
-          <button
-            class="btn btn-install"
-            onClick={() => void intent({ kind: 'answer', id: prompt.id, ok: true })}
-          >
-            {t('dialog.ok')}
-          </button>
-        </>
-      }
-    >
-      {listed && prompt.items.length ? (
-        <ul class="prompt-items">
-          {prompt.items.map((item) => (
-            <li key={item}>{item}</li>
-          ))}
-        </ul>
-      ) : null}
-    </Dialog>
-  );
-}
 
 function Screen({
   ui,
@@ -131,39 +88,18 @@ export function App() {
   }
 
   return (
-    <div class="main">
+    <div class={`main ${ui.project.borderless ? 'borderless' : ''}`}>
       {ui.theme === 'css' ? <link rel="stylesheet" href="/theme.css" /> : null}
-      <div class={`content ${ui.project.borderless ? 'borderless' : ''}`}>
-        {ui.project.borderless ? (
-          <div class="controls">
-            <button class="cont-minimize" onClick={() => void invoke('window_minimize')}>
-              <IconMinimize />
-            </button>
-            <button class="cont-close" onClick={() => void invoke('window_close')}>
-              <IconClose />
-            </button>
-          </div>
-        ) : null}
-        {/* a CSS theme draws `.image` itself */}
-        <div class="image">
-          {ui.theme === 'image' ? (
-            <img src="/theme.webp" alt={ui.project.title} />
-          ) : ui.theme === 'none' ? (
-            <div class="image-default">
-              <WizardArt />
-            </div>
-          ) : null}
+      {ui.project.borderless ? (
+        <div class="controls">
+          <button class="cont-minimize" onClick={() => void invoke('window_minimize')}>
+            <IconMinimize />
+          </button>
+          <button class="cont-close" onClick={() => void invoke('window_close')}>
+            <IconClose />
+          </button>
         </div>
-        <div class="right">
-          <div class="title">{ui.project.title}</div>
-          <div class="desc">{ui.project.description}</div>
-          <Screen
-            ui={ui}
-            onOpenSource={() => setPanel('source')}
-            onOpenCdk={() => setPanel('cdk')}
-          />
-        </div>
-      </div>
+      ) : null}
       {panel === 'source' ? (
         <SourcePanel
           ui={ui}
@@ -173,8 +109,7 @@ export function App() {
             setPanel('cdk');
           }}
         />
-      ) : null}
-      {panel === 'cdk' ? (
+      ) : panel === 'cdk' ? (
         <CdkPanel
           ui={ui}
           verifyUri={cdkUri}
@@ -188,8 +123,29 @@ export function App() {
             setPanel(null);
           }}
         />
-      ) : null}
-      {ui.pending ? <PromptModal ui={ui} /> : null}
+      ) : (
+        <div class={`content ${ui.project.borderless ? 'borderless' : ''}`}>
+          {/* a CSS theme draws `.image` itself */}
+          <div class="image">
+            {ui.theme === 'image' ? (
+              <img src="/theme.webp" alt={ui.project.title} />
+            ) : ui.theme === 'none' ? (
+              <div class="image-default">
+                <WizardArt />
+              </div>
+            ) : null}
+          </div>
+          <div class="right">
+            <div class="title">{ui.project.title}</div>
+            <div class="desc">{ui.project.description}</div>
+            <Screen
+              ui={ui}
+              onOpenSource={() => setPanel('source')}
+              onOpenCdk={() => setPanel('cdk')}
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -36,6 +36,7 @@ export function CdkPanel({
   }, [ui.cdk, onConfirmed]);
 
   function submit() {
+    if (checking) return;
     void intent({ kind: 'set_cdk', cdk: value, uri });
     if (!value) {
       onConfirmed();
@@ -46,9 +47,16 @@ export function CdkPanel({
     <Dialog
       title={<div class="title">{t('dialog.mirrorc_cdk_title')}</div>}
       desc={<div class="desc">{t('dialog.mirrorc_cdk_hint')}</div>}
+      onClose={onCancel}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          submit();
+        }
+      }}
       footer={
         <>
-          <button class="btn btn-install btn-install-2rd neutral" onClick={onCancel}>
+          <button class="btn btn-install neutral" onClick={onCancel}>
             {t('dialog.cancel')}
           </button>
           <button class="btn btn-install" disabled={checking} onClick={submit}>
@@ -64,9 +72,8 @@ export function CdkPanel({
         placeholder={t('dialog.mirrorc_cdk_placeholder')}
         onInput={setValue}
       />
-      <div class="desc">
+      <div class="cdk-link">
         <a
-          style={{ cursor: 'pointer' }}
           onClick={() =>
             void invoke('launch', {
               path: `https://mirrorchyan.com/?source=${encodeURIComponent(`Kachina${ui.project.app_name}`)}`,

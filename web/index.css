@@ -4,6 +4,9 @@ body,
   overflow: hidden;
   margin: 0;
 }
+body {
+  font-family: var(--fontFamilyBase);
+}
 @media (prefers-color-scheme: dark) {
   body {
     margin: 0;
@@ -36,11 +39,13 @@ body,
     --lineHeightHero900: 52px;
     --lineHeightHero1000: 92px;
     --fontFamilyBase:
-      'Segoe UI', 'Segoe UI Web (West European)', -apple-system,
-      BlinkMacSystemFont, Roboto, 'Helvetica Neue', sans-serif;
+      'Segoe UI', 'Segoe UI Web (West European)', 'Microsoft YaHei UI',
+      'Microsoft YaHei', -apple-system, BlinkMacSystemFont, Roboto,
+      'Helvetica Neue', sans-serif;
     --fontFamilyMonospace: Consolas, 'Courier New', Courier, monospace;
     --fontFamilyNumeric:
-      Bahnschrift, 'Segoe UI', 'Segoe UI Web (West European)', -apple-system,
+      Bahnschrift, 'Segoe UI', 'Segoe UI Web (West European)',
+      'Microsoft YaHei UI', 'Microsoft YaHei', -apple-system,
       BlinkMacSystemFont, Roboto, 'Helvetica Neue', sans-serif;
     --fontWeightRegular: 400;
     --fontWeightMedium: 500;
@@ -303,11 +308,13 @@ body,
     --lineHeightHero900: 52px;
     --lineHeightHero1000: 92px;
     --fontFamilyBase:
-      'Segoe UI', 'Segoe UI Web (West European)', -apple-system,
-      BlinkMacSystemFont, Roboto, 'Helvetica Neue', sans-serif;
+      'Segoe UI', 'Segoe UI Web (West European)', 'Microsoft YaHei UI',
+      'Microsoft YaHei', -apple-system, BlinkMacSystemFont, Roboto,
+      'Helvetica Neue', sans-serif;
     --fontFamilyMonospace: Consolas, 'Courier New', Courier, monospace;
     --fontFamilyNumeric:
-      Bahnschrift, 'Segoe UI', 'Segoe UI Web (West European)', -apple-system,
+      Bahnschrift, 'Segoe UI', 'Segoe UI Web (West European)',
+      'Microsoft YaHei UI', 'Microsoft YaHei', -apple-system,
       BlinkMacSystemFont, Roboto, 'Helvetica Neue', sans-serif;
     --fontWeightRegular: 400;
     --fontWeightMedium: 500;
@@ -550,14 +557,7 @@ body,
   color: rgb(255, 255, 255);
   cursor: pointer;
   display: flex;
-  font-family:
-    'Segoe UI',
-    'Segoe UI Web (West European)',
-    -apple-system,
-    BlinkMacSystemFont,
-    Roboto,
-    'Helvetica Neue',
-    sans-serif;
+  font-family: var(--fontFamilyBase);
   font-size: 14px;
   font-weight: 600;
   justify-content: center;
