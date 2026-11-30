@@ -349,19 +349,28 @@ fn apply_theme(image: Option<&[u8]>) -> Theme {
     }
 }
 
+fn is_webp(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP"
+}
+
+fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
+}
+
 fn identify_and_install_theme(bytes: &[u8]) -> Theme {
-    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+    if is_webp(bytes) {
         crate::host::assets::set_theme_webp(bytes.to_vec());
         return Theme::Image;
     }
-    if bytes.len() >= 4 && bytes[0..4] == [0x28, 0xB5, 0x2F, 0xFD] {
+    if bytes.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
         if let Ok(decoded) = zstd::decode_all(bytes) {
             return install_decoded_theme(decoded);
         }
     }
-    let n = bytes.len().min(16);
+    let body = strip_utf8_bom(bytes);
+    let n = body.len().min(16);
     if n > 0
-        && bytes[..n]
+        && body[..n]
             .iter()
             .all(|b| (0x20..=0x7e).contains(b) || matches!(b, b'\n' | b'\r' | b'\t'))
     {
@@ -373,10 +382,15 @@ fn identify_and_install_theme(bytes: &[u8]) -> Theme {
 }
 
 fn install_decoded_theme(decoded: Vec<u8>) -> Theme {
-    let trimmed = decoded
+    if is_webp(&decoded) {
+        crate::host::assets::set_theme_webp(decoded);
+        return Theme::Image;
+    }
+    let body = strip_utf8_bom(&decoded);
+    let trimmed = body
         .iter()
         .position(|b| !b.is_ascii_whitespace())
-        .map(|i| decoded[i])
+        .map(|i| body[i])
         .unwrap_or(0);
     if trimmed == b'<' {
         crate::host::assets::set_html_override(decoded);
@@ -916,5 +930,35 @@ mod tests {
         assert_eq!(sources.len(), 2);
         assert!(sources[1].hidden);
         assert!(!sources[0].hidden);
+    }
+
+    #[test]
+    fn identify_theme_handles_zstd_raw_webp_and_bom() {
+        let webp = b"RIFF\x10\x00\x00\x00WEBPVP8 \x00\x00\x00\x00";
+        assert_eq!(identify_and_install_theme(webp), Theme::Image);
+
+        let zstd_webp = zstd::encode_all(webp.as_slice(), 3).unwrap();
+        assert_eq!(identify_and_install_theme(&zstd_webp), Theme::Image);
+
+        let zstd_css = zstd::encode_all(b"body { color: #fff; }".as_slice(), 3).unwrap();
+        assert_eq!(identify_and_install_theme(&zstd_css), Theme::Css);
+
+        let zstd_bom_css =
+            zstd::encode_all(b"\xEF\xBB\xBFbody { color: #fff; }".as_slice(), 3).unwrap();
+        assert_eq!(identify_and_install_theme(&zstd_bom_css), Theme::Css);
+
+        let zstd_bom_html =
+            zstd::encode_all(b"\xEF\xBB\xBF  <!doctype html><html></html>".as_slice(), 3)
+                .unwrap();
+        assert_eq!(identify_and_install_theme(&zstd_bom_html), Theme::Html);
+
+        assert_eq!(
+            identify_and_install_theme(b"body { color: red; }"),
+            Theme::Css
+        );
+        assert_eq!(
+            identify_and_install_theme(b"\xEF\xBB\xBFbody { color: red; }"),
+            Theme::Css
+        );
     }
 }

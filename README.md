@@ -77,7 +77,7 @@
 kachina-builder.exe pack -c kachina.config.json -o Kachina.update.exe
 ```
 
-可选：为输出的 exe 设置图标和自定义css/左侧图片：
+可选：为输出的 exe 设置图标和自定义 CSS / 左侧图片（打包时会自动对 `-t` 传入的 CSS/HTML 文本主题做 zstd 压缩写入 `\0IMAGE`，安装器同时兼容明文与 zstd 压缩 CSS）：
 
 ```bat
 kachina-builder.exe pack -c kachina.config.json -o Kachina.update.exe --icon icon.ico -t [custom.css | custom.webp]
