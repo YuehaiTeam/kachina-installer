@@ -187,10 +187,20 @@ pub struct Dfs2SessionInsights {
     pub servers: Vec<InsightItem>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Dfs2SessionStatus {
+    Completed,
+    Failed,
+    Cancelled,
+}
+
 #[derive(Deserialize, Serialize, Debug)]
 pub struct Dfs2DeleteRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub insights: Option<Dfs2SessionInsights>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<Dfs2SessionStatus>,
 }
 
 // DFS2 API commands
@@ -225,6 +235,8 @@ pub async fn get_dfs2_metadata(
         number("dfs-preferred-part-upper-bytes"),
         number("dfs-preferred-part-lower-bytes"),
         number("dfs-download-concurrency").and_then(|n| usize::try_from(n).ok()),
+        number("dfs-slow-speed-bytes"),
+        number("dfs-max-retries"),
     );
     let body_text = res
         .text()
@@ -310,8 +322,9 @@ pub const END_SESSION_TIMEOUT: Duration = Duration::from_secs(10);
 pub async fn end_dfs2_session(
     session_api_url: String,
     insights: Option<Dfs2SessionInsights>,
+    status: Option<Dfs2SessionStatus>,
 ) -> anyhow::Result<()> {
-    let request_body = Dfs2DeleteRequest { insights };
+    let request_body = Dfs2DeleteRequest { insights, status };
 
     let res = API_CLIENT
         .delete(&session_api_url)
@@ -609,5 +622,55 @@ mod tests {
             "{:#}",
             err.error
         );
+    }
+
+    #[test]
+    fn delete_request_serializes_three_state_status_and_omits_none() {
+        let none = serde_json::to_value(Dfs2DeleteRequest {
+            insights: None,
+            status: None,
+        })
+        .unwrap();
+        assert_eq!(none, serde_json::json!({}));
+
+        for (status, expected) in [
+            (Dfs2SessionStatus::Completed, "completed"),
+            (Dfs2SessionStatus::Failed, "failed"),
+            (Dfs2SessionStatus::Cancelled, "cancelled"),
+        ] {
+            let v = serde_json::to_value(Dfs2DeleteRequest {
+                insights: None,
+                status: Some(status),
+            })
+            .unwrap();
+            assert_eq!(v, serde_json::json!({ "status": expected }));
+        }
+    }
+
+    #[tokio::test]
+    async fn dfs2_metadata_parses_slow_speed_and_max_retries_headers() {
+        let body = r#"{"resource_version":"1","name":"app","data":null}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\ndfs-slow-speed-bytes: 0\r\ndfs-max-retries: 9\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let url = answer_with(resp.into_bytes()).await;
+        let (_, policy) = get_dfs2_metadata(url).await.unwrap();
+        assert_eq!(policy.slow_speed_bytes, 0);
+        assert_eq!(policy.max_retries, 4);
+
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\ndfs-slow-speed-bytes: 5000\r\ndfs-max-retries: 0\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let url = answer_with(resp.into_bytes()).await;
+        let (_, policy) = get_dfs2_metadata(url).await.unwrap();
+        assert_eq!(
+            policy.slow_speed_bytes,
+            crate::session::download_plan::MIN_SLOW_SPEED_BYTES
+        );
+        assert_eq!(policy.max_retries, 0);
     }
 }

@@ -102,6 +102,8 @@ pub struct IpcError {
     pub network: Option<(String, String)>,
     /// 没有网络失败时，链上本地 io 错误的码，用途同 `network`。
     pub local_io: Option<String>,
+    /// 是否为解码/校验/打补丁侧错误（与下载侧网络读错误按结构区分）。
+    pub decode_failure: bool,
 }
 
 impl IpcError {
@@ -135,6 +137,7 @@ impl IpcError {
             insight: err.insight.clone(),
             network,
             local_io,
+            decode_failure: crate::utils::error::is_decode_failure(&err.error),
         }
     }
 
@@ -165,6 +168,11 @@ impl IpcError {
             })
         } else {
             anyhow::anyhow!(self.message)
+        };
+        let error = if self.decode_failure {
+            crate::utils::error::tag_decode_failure(error)
+        } else {
+            error
         };
         TACommandError {
             error,
@@ -270,6 +278,7 @@ mod tests {
                         insight: Some(insight(Some("HASH_MISMATCH_ERR"))),
                         network: Some(("NET_RESET".into(), "DOWNLOAD_FAILED".into())),
                         local_io: None,
+                        decode_failure: false,
                     }),
                 ],
                 insight: insight(None),
@@ -394,6 +403,7 @@ mod tests {
             md5: None,
             xxh: Some("ff".into()),
             clear_installer_index_mark: Some(false),
+            initial_used: 0,
         });
         let back = roundtrip(&op);
         let IpcOperation::InstallFile(args) = back else {

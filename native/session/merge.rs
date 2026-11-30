@@ -220,10 +220,10 @@ pub fn plan_tasks(
 }
 
 /// The ranges the executor can request for `tasks`: a single file's planned
-/// diff and the whole file (sliced, and in one piece for retries); a merged
-/// request's range and each member's whole file, which a failed member falls
-/// back to. An embedded file declares its whole file, in one piece, for the
-/// retry after a failed local read, only when the session installs the
+/// diff and the whole file (sliced per `Policy`); a merged request's range
+/// and each member's whole file, which a failed member falls back to. An
+/// embedded file declares its whole file (sliced per `Policy`) for online
+/// fallback after a failed local read, only when the session installs the
 /// online version and needs a session for other files anyway: an install
 /// that reads every file from the package does not depend on the server.
 pub fn dfs2_ranges(tasks: &[InstallTask], ctx: &SourceCtx, hash_key: HashKey) -> Vec<String> {
@@ -234,14 +234,14 @@ pub fn dfs2_ranges(tasks: &[InstallTask], ctx: &SourceCtx, hash_key: HashKey) ->
             InstallTask::Merged { range, files, .. } => {
                 ranges.push(range.clone());
                 for file in files {
-                    add_whole_ranges(&mut ranges, &file.item, ctx, hash_key, true);
+                    add_whole_ranges(&mut ranges, &file.item, ctx, hash_key);
                 }
             }
             InstallTask::Single(plan) => {
                 let diff = match &plan.source {
                     FileSource::Embedded(_) => {
                         if !ctx.local_package() {
-                            add_whole_ranges(&mut retries, &plan.item, ctx, hash_key, false);
+                            add_whole_ranges(&mut retries, &plan.item, ctx, hash_key);
                         }
                         continue;
                     }
@@ -250,9 +250,9 @@ pub fn dfs2_ranges(tasks: &[InstallTask], ctx: &SourceCtx, hash_key: HashKey) ->
                 };
                 let hash = hash_of_item(&plan.item, hash_key);
                 if let Some(name) = diff.zip(hash).and_then(|(p, h)| diff_name(p, &h, hash_key)) {
-                    add_index_range(&mut ranges, ctx, &name, true);
+                    add_index_range(&mut ranges, ctx, &name);
                 }
-                add_whole_ranges(&mut ranges, &plan.item, ctx, hash_key, true);
+                add_whole_ranges(&mut ranges, &plan.item, ctx, hash_key);
             }
         }
     }
@@ -269,36 +269,19 @@ fn add_whole_ranges(
     item: &FileMeta,
     ctx: &SourceCtx,
     key: HashKey,
-    slices: bool,
 ) {
     if let Some(hash) = hash_of_item(item, key) {
-        add_index_range(ranges, ctx, &hash, slices);
+        add_index_range(ranges, ctx, &hash);
     }
     if item.installer.unwrap_or(false) && ctx.installer_end > 0 {
         ranges.push(format!("0-{}", ctx.installer_end.saturating_sub(1)));
     }
 }
 
-/// The entry's range, and with `slices` its parts under the policy. A range
-/// straddling a hint window's boundary is declared cut on the boundary:
-/// signed as one piece it would be refused.
-fn add_index_range(ranges: &mut Vec<String>, ctx: &SourceCtx, name: &str, slices: bool) {
+/// The entry's parts under the policy and window boundaries.
+fn add_index_range(ranges: &mut Vec<String>, ctx: &SourceCtx, name: &str) {
     if let Some(file) = ctx.find(name) {
         let windows = ctx.merge_windows.as_deref();
-        ranges.extend(
-            download_plan::cut_at_windows(
-                Range {
-                    start: file.offset as u64,
-                    len: file.size as u64,
-                },
-                windows,
-            )
-            .into_iter()
-            .map(Range::key),
-        );
-        if !slices {
-            return;
-        }
         ranges.extend(
             ctx.policy
                 .split_bounded(

@@ -3,6 +3,11 @@
 
 pub const MIB: u64 = 1024 * 1024;
 pub const SMALL_FILE: u64 = MIB;
+pub const DEFAULT_SLOW_SPEED_BYTES: u64 = 30 * 1024;
+pub const MIN_SLOW_SPEED_BYTES: u64 = 10 * 1024;
+pub const MAX_SLOW_SPEED_BYTES: u64 = 100 * 1024;
+pub const DEFAULT_MAX_RETRIES: u8 = 2;
+pub const MAX_RETRIES_LIMIT: u8 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Range {
@@ -26,6 +31,10 @@ pub struct Policy {
     pub upper: u64,
     pub maximum: u64,
     pub concurrency: usize,
+    /// 常规慢流掐断下限（B/s）；`0` 表示关闭全部 `TOO_SLOW` 掐断。
+    pub slow_speed_bytes: u64,
+    /// 分片级重试预算 N（每个字节最多请求 1 + N 次）。
+    pub max_retries: u8,
 }
 
 impl Default for Policy {
@@ -35,17 +44,21 @@ impl Default for Policy {
             upper: 25 * MIB,
             maximum: 50 * MIB,
             concurrency: 16,
+            slow_speed_bytes: DEFAULT_SLOW_SPEED_BYTES,
+            max_retries: DEFAULT_MAX_RETRIES,
         }
     }
 }
 
 impl Policy {
-    /// 大小建议必须整组有效；并发独立处理。缩放只限制资源，不改变包格式。
+    /// 大小建议必须整组有效；并发、慢流下限与重试次数各自独立处理。缩放只限制资源，不改变包格式。
     pub fn from_hints(
         maximum: Option<u64>,
         upper: Option<u64>,
         lower: Option<u64>,
         concurrency: Option<usize>,
+        slow_speed_bytes: Option<u64>,
+        max_retries: Option<u64>,
     ) -> Self {
         let mut policy = Self::default();
         if let (Some(maximum), Some(upper), Some(lower)) = (maximum, upper, lower) {
@@ -62,6 +75,16 @@ impl Policy {
         }
         if let Some(n) = concurrency.filter(|n| *n > 0) {
             policy.concurrency = n.min(16);
+        }
+        if let Some(speed) = slow_speed_bytes {
+            policy.slow_speed_bytes = if speed == 0 {
+                0
+            } else {
+                speed.clamp(MIN_SLOW_SPEED_BYTES, MAX_SLOW_SPEED_BYTES)
+            };
+        }
+        if let Some(retries) = max_retries {
+            policy.max_retries = retries.min(u64::from(MAX_RETRIES_LIMIT)) as u8;
         }
         policy
     }
@@ -456,17 +479,78 @@ mod tests {
     #[test]
     fn hints_are_atomic_and_bounded() {
         assert_eq!(
-            Policy::from_hints(Some(25 * MIB), None, Some(10 * MIB), None),
+            Policy::from_hints(Some(25 * MIB), None, Some(10 * MIB), None, None, None),
             Policy::default()
         );
         assert_eq!(
-            Policy::from_hints(Some(10 * MIB), Some(25 * MIB), Some(MIB), None),
+            Policy::from_hints(Some(10 * MIB), Some(25 * MIB), Some(MIB), None, None, None),
             Policy::default()
         );
-        let p = Policy::from_hints(Some(512 * MIB), Some(256 * MIB), Some(128 * MIB), Some(100));
+        let p = Policy::from_hints(
+            Some(512 * MIB),
+            Some(256 * MIB),
+            Some(128 * MIB),
+            Some(100),
+            None,
+            None,
+        );
         assert_eq!(
-            (p.maximum, p.upper, p.lower, p.concurrency),
-            (256 * MIB, 128 * MIB, 64 * MIB, 16)
+            (
+                p.maximum,
+                p.upper,
+                p.lower,
+                p.concurrency,
+                p.slow_speed_bytes,
+                p.max_retries
+            ),
+            (
+                256 * MIB,
+                128 * MIB,
+                64 * MIB,
+                16,
+                DEFAULT_SLOW_SPEED_BYTES,
+                DEFAULT_MAX_RETRIES
+            )
+        );
+
+        // dfs-slow-speed-bytes: 0 disables all TOO_SLOW; non-zero clamps to 10 KiB..=100 KiB
+        assert_eq!(
+            Policy::from_hints(None, None, None, None, Some(0), None).slow_speed_bytes,
+            0
+        );
+        assert_eq!(
+            Policy::from_hints(None, None, None, None, Some(1), None).slow_speed_bytes,
+            MIN_SLOW_SPEED_BYTES
+        );
+        assert_eq!(
+            Policy::from_hints(None, None, None, None, Some(10240), None).slow_speed_bytes,
+            10240
+        );
+        assert_eq!(
+            Policy::from_hints(None, None, None, None, Some(50000), None).slow_speed_bytes,
+            50000
+        );
+        assert_eq!(
+            Policy::from_hints(None, None, None, None, Some(200_000), None).slow_speed_bytes,
+            MAX_SLOW_SPEED_BYTES
+        );
+
+        // dfs-max-retries: clamps to 0..=4
+        assert_eq!(
+            Policy::from_hints(None, None, None, None, None, Some(0)).max_retries,
+            0
+        );
+        assert_eq!(
+            Policy::from_hints(None, None, None, None, None, Some(3)).max_retries,
+            3
+        );
+        assert_eq!(
+            Policy::from_hints(None, None, None, None, None, Some(4)).max_retries,
+            4
+        );
+        assert_eq!(
+            Policy::from_hints(None, None, None, None, None, Some(999)).max_retries,
+            4
         );
     }
 
