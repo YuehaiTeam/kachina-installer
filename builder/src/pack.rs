@@ -1,4 +1,6 @@
 use std::path::PathBuf;
+
+use async_compression::tokio::bufread::ZstdEncoder;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 use crate::pack_format::embedded_name::{check_index_name, check_tlv_name, EmbeddedNameError};
@@ -66,19 +68,16 @@ pub async fn pack_cli(args: PackArgs) -> Result<(), String> {
         None
     };
     let image = if let Some(image) = args.image {
-        let image_size = tokio::fs::metadata(&image).await;
-        if image_size.is_err() {
-            return Err(format!("Failed to get image size: {:?}", image_size.err()));
-        }
-        let image_size = image_size.unwrap().len() as u32;
-        let imagef = tokio::fs::File::open(image).await;
-        if imagef.is_err() {
-            return Err(format!("Failed to open image: {:?}", imagef.err()));
-        }
+        let raw = tokio::fs::read(&image)
+            .await
+            .map_err(|e| format!("Failed to read image {:?}: {e}", image))?;
+        let data = prepare_theme_bytes(raw)
+            .await
+            .map_err(|e| format!("Failed to compress image {:?}: {e}", image))?;
         Some(PackFile {
             name: "\0IMAGE".to_string(),
-            size: image_size as usize,
-            data: Box::new(imagef.unwrap()) as Box<dyn AsyncRead + Unpin + Send>,
+            size: data.len(),
+            data: Box::new(std::io::Cursor::new(data)) as Box<dyn AsyncRead + Unpin + Send>,
         })
     } else {
         None
@@ -443,6 +442,39 @@ pub async fn pack(
     Ok(())
 }
 
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+fn should_compress_theme(raw: &[u8]) -> bool {
+    if raw.is_empty()
+        || raw.starts_with(&ZSTD_MAGIC)
+        || (raw.len() >= 12 && &raw[0..4] == b"RIFF" && &raw[8..12] == b"WEBP")
+        || raw.starts_with(&PNG_MAGIC)
+        || raw.starts_with(&[0xFF, 0xD8, 0xFF])
+        || raw.starts_with(b"GIF87a")
+        || raw.starts_with(b"GIF89a")
+    {
+        return false;
+    }
+    !raw.contains(&0) && std::str::from_utf8(raw).is_ok()
+}
+
+/// Compress text themes (CSS/HTML) with zstd when smaller; leave images,
+/// existing zstd frames, and incompressible inputs untouched.
+async fn prepare_theme_bytes(raw: Vec<u8>) -> Result<Vec<u8>, tokio::io::Error> {
+    if !should_compress_theme(&raw) {
+        return Ok(raw);
+    }
+    let mut encoder = ZstdEncoder::with_quality(raw.as_slice(), async_compression::Level::Best);
+    let mut compressed = Vec::new();
+    tokio::io::copy(&mut encoder, &mut compressed).await?;
+    if compressed.len() < raw.len() {
+        Ok(compressed)
+    } else {
+        Ok(raw)
+    }
+}
+
 fn validate_pack_names(config: &PackConfig) -> Result<(), EmbeddedNameError> {
     if let Some(image) = &config.image {
         check_tlv_name(&image.name)?;
@@ -718,5 +750,45 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("4 GiB"), "{err}");
         assert!(bytes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn theme_compression_packs_text_and_skips_binary_or_zstd() {
+        let css = ".card { background: #1e1e1e; color: #f0f0f0; }\n"
+            .repeat(8)
+            .into_bytes();
+        let packed_css = super::prepare_theme_bytes(css.clone()).await.unwrap();
+        assert!(packed_css.starts_with(&super::ZSTD_MAGIC));
+        assert!(packed_css.len() < css.len());
+        let mut decoder =
+            async_compression::tokio::bufread::ZstdDecoder::new(packed_css.as_slice());
+        let mut decoded = Vec::new();
+        tokio::io::copy(&mut decoder, &mut decoded).await.unwrap();
+        assert_eq!(decoded, css);
+
+        // Already-compressed zstd input (e.g. from `extract`) must not be wrapped again.
+        let repacked = super::prepare_theme_bytes(packed_css.clone())
+            .await
+            .unwrap();
+        assert_eq!(repacked, packed_css);
+
+        // Incompressible tiny text stays raw.
+        let tiny_css = b"a{color:red}".to_vec();
+        assert_eq!(
+            super::prepare_theme_bytes(tiny_css.clone()).await.unwrap(),
+            tiny_css
+        );
+
+        // Known image headers are never compressed even when their tail is repetitive.
+        let mut webp = b"RIFF0000WEBP".to_vec();
+        webp.extend(std::iter::repeat_n(b'A', 256));
+        assert_eq!(
+            super::prepare_theme_bytes(webp.clone()).await.unwrap(),
+            webp
+        );
+
+        let mut png = super::PNG_MAGIC.to_vec();
+        png.extend(std::iter::repeat_n(b'A', 256));
+        assert_eq!(super::prepare_theme_bytes(png.clone()).await.unwrap(), png);
     }
 }
