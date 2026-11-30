@@ -21,13 +21,11 @@ pub struct Config {
     pub prefetch_bytes: usize,
     pub slow_speed_bytes: u64,
     pub max_retries: u8,
-    pub total_parts: usize,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Job {
     pub session: String,
     pub large: bool,
-    pub part_delta: i32,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Resolve {
@@ -91,7 +89,6 @@ pub struct Session {
     pub dl_dir: String,
     pub slow_speed_bytes: u64,
     pub max_retries: u8,
-    unfinished_parts: AtomicUsize,
     active_streams: Mutex<Vec<Arc<ActiveStream>>>,
     completed_speeds: Mutex<Vec<u64>>,
     large: Arc<Semaphore>,
@@ -163,38 +160,6 @@ impl Session {
         };
         fair_share.max(median)
     }
-
-    pub fn unfinished_parts(&self) -> usize {
-        self.unfinished_parts.load(Ordering::Relaxed)
-    }
-
-    pub fn mark_part_completed(&self) {
-        let _ = self
-            .unfinished_parts
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                Some(v.saturating_sub(1))
-            });
-    }
-
-    pub fn restore_unfinished_parts(&self, n: usize) {
-        if n > 0 {
-            self.unfinished_parts.fetch_add(n, Ordering::Relaxed);
-        }
-    }
-
-    pub fn adjust_unfinished_parts(&self, delta: i32) {
-        if delta > 0 {
-            self.unfinished_parts
-                .fetch_add(delta as usize, Ordering::Relaxed);
-        } else if delta < 0 {
-            let sub = delta.unsigned_abs() as usize;
-            let _ = self
-                .unfinished_parts
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                    Some(v.saturating_sub(sub))
-                });
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -240,7 +205,6 @@ pub fn begin(config: Config) {
             dl_dir: config.dl_dir,
             slow_speed_bytes: config.slow_speed_bytes,
             max_retries: config.max_retries,
-            unfinished_parts: AtomicUsize::new(config.total_parts),
             active_streams: Mutex::new(Vec::new()),
             completed_speeds: Mutex::new(Vec::new()),
             large,
@@ -258,14 +222,6 @@ pub fn cancel(id: &str) {
 pub fn end(id: &str) {
     SESSIONS.lock().unwrap().remove(id);
 }
-#[cfg(test)]
-pub(crate) fn session_unfinished_parts(id: &str) -> Option<usize> {
-    SESSIONS
-        .lock()
-        .unwrap()
-        .get(id)
-        .map(|s| s.unfinished_parts())
-}
 pub fn context(job: &Job, network: bool) -> anyhow::Result<Context> {
     let session = SESSIONS
         .lock()
@@ -273,9 +229,6 @@ pub fn context(job: &Job, network: bool) -> anyhow::Result<Context> {
         .get(&job.session)
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("download session is closed"))?;
-    if job.part_delta != 0 {
-        session.adjust_unfinished_parts(job.part_delta);
-    }
     if network {
         session.first[job.large as usize].fetch_add(1, Ordering::Relaxed);
     }
@@ -389,12 +342,6 @@ where
     spawn_with_context(ctx, future)
 }
 
-pub fn mark_job_part_completed() {
-    let _ = CURRENT.try_with(|ctx| {
-        ctx.session.mark_part_completed();
-    });
-}
-
 pub fn finish(ctx: &Context) {
     ctx.stop.cancel();
     if ctx.first.swap(false, Ordering::Relaxed) {
@@ -475,7 +422,6 @@ struct PartRunState {
     used: Vec<u8>,
     requested: Vec<bool>,
     download_failed: bool,
-    completed_parts: usize,
 }
 
 pub(super) struct PartAttemptOutcome {
@@ -485,7 +431,6 @@ pub(super) struct PartAttemptOutcome {
 }
 
 pub(super) struct PartAttemptHandle {
-    session: Arc<Session>,
     stop: CancellationToken,
     worker: tokio::task::JoinHandle<anyhow::Result<()>>,
     state: Arc<Mutex<PartRunState>>,
@@ -502,19 +447,10 @@ impl PartAttemptHandle {
             .await
             .map_err(anyhow::Error::from)
             .and_then(|r| r);
-        let (download_failed, requested, used, completed_parts) = {
-            let mut g = self.state.lock().unwrap();
-            let completed = std::mem::take(&mut g.completed_parts);
-            (
-                g.download_failed,
-                g.requested.clone(),
-                g.used.clone(),
-                completed,
-            )
+        let (download_failed, requested, used) = {
+            let g = self.state.lock().unwrap();
+            (g.download_failed, g.requested.clone(), g.used.clone())
         };
-        if !success && completed_parts > 0 {
-            self.session.restore_unfinished_parts(completed_parts);
-        }
         if success {
             worker_res?;
         }
@@ -641,8 +577,6 @@ async fn prefetch(
         drop(file);
         match outcome {
             Ok(()) => {
-                CURRENT.with(|c| c.session.mark_part_completed());
-                state.lock().unwrap().completed_parts += 1;
                 return Ok(PartFile {
                     file: temp,
                     _space: space,
@@ -677,7 +611,6 @@ pub(super) fn stream_parts(
         used: initial_used,
         requested: vec![false; part_count],
         download_failed: false,
-        completed_parts: 0,
     }));
     let unbounded = Arc::new(AtomicBool::new(false));
     let ctx = CURRENT.with(Clone::clone);
@@ -894,8 +827,6 @@ pub(super) fn stream_parts(
                         }
                     }
                 }
-                ctx.session.mark_part_completed();
-                state.lock().unwrap().completed_parts += 1;
                 drop(network_pending);
             }
             Ok(())
@@ -925,7 +856,6 @@ pub(super) fn stream_parts(
         rx.recv().await.map(|item| (item, rx))
     });
     let handle = PartAttemptHandle {
-        session: ctx.session,
         stop: attempt_stop,
         worker,
         state,
@@ -1027,16 +957,11 @@ mod tests {
             prefetch_bytes: 256 * 1024 * 1024,
             slow_speed_bytes: crate::session::download_plan::DEFAULT_SLOW_SPEED_BYTES,
             max_retries: crate::session::download_plan::DEFAULT_MAX_RETRIES,
-            total_parts: match &args.mode {
-                InstallFileMode::Direct(InstallFileSource::Sliced { parts, .. }) => parts.len(),
-                _ => 1,
-            },
         });
         let ctx = context(
             &Job {
                 session: id.clone(),
                 large: true,
-                part_delta: 0,
             },
             true,
         )
@@ -1266,13 +1191,11 @@ mod tests {
             prefetch_bytes: 0,
             slow_speed_bytes: crate::session::download_plan::DEFAULT_SLOW_SPEED_BYTES,
             max_retries: crate::session::download_plan::DEFAULT_MAX_RETRIES,
-            total_parts: 1,
         });
         let ctx = context(
             &Job {
                 session: id.clone(),
                 large: true,
-                part_delta: 0,
             },
             true,
         )
@@ -1315,7 +1238,6 @@ mod tests {
             &Job {
                 session: id.clone(),
                 large: true,
-                part_delta: 0,
             },
             true,
         )
@@ -1429,13 +1351,11 @@ mod tests {
             prefetch_bytes: 0,
             slow_speed_bytes: 30 * 1024,
             max_retries: 2,
-            total_parts: 4,
         });
         let ctx = context(
             &Job {
                 session: id.clone(),
                 large: true,
-                part_delta: 0,
             },
             false,
         )
@@ -1519,7 +1439,6 @@ mod tests {
                 prefetch_bytes: 0,
                 slow_speed_bytes: 30 * 1024,
                 max_retries: 2,
-                total_parts: 1,
             },
             sliced_args(&parts, &target, data.len()),
         )
@@ -1587,7 +1506,6 @@ mod tests {
                 prefetch_bytes: 0, // disable prefetch so part 2 is unrequested during attempt 1
                 slow_speed_bytes: 30 * 1024,
                 max_retries: 1, // N = 1 -> each part allowed at most 2 requests
-                total_parts: 3,
             },
             sliced_args(&parts, &target, data.len()),
         )
@@ -1651,7 +1569,6 @@ mod tests {
                 prefetch_bytes: 0,
                 slow_speed_bytes: 30 * 1024,
                 max_retries: 1,
-                total_parts: 1,
             },
             sliced_args(&[(0, len as u64)], &target, data.len()),
         )
@@ -1702,7 +1619,6 @@ mod tests {
                     prefetch_bytes: 0,
                     slow_speed_bytes: 30 * 1024,
                     max_retries,
-                    total_parts: 1,
                 },
                 args,
             )
@@ -1744,13 +1660,11 @@ mod tests {
             prefetch_bytes: 1024 * 1024,
             slow_speed_bytes: crate::session::download_plan::DEFAULT_SLOW_SPEED_BYTES,
             max_retries: 1,
-            total_parts: 2,
         });
         let ctx = context(
             &Job {
                 session: id.clone(),
                 large: true,
-                part_delta: 0,
             },
             true,
         )

@@ -9,10 +9,7 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
     task::{Context as TaskContext, Poll},
     time::{Duration, Instant},
 };
@@ -64,11 +61,8 @@ impl std::error::Error for ClassifiedNetworkError {
 pub const STALL_WINDOW: Duration = Duration::from_secs(5);
 pub const STALL_THRESHOLD_BYTES: u64 = 5 * 1024;
 pub const SLOW_WINDOW: Duration = Duration::from_secs(20);
-pub const TAIL_WINDOW: Duration = Duration::from_secs(10);
 pub const LARGE_PART_BYTES: u64 = 10 * 1024 * 1024;
 pub const LARGE_PART_MIN_SPEED: u64 = 100 * 1024;
-pub const TAIL_MIN_SPEED: u64 = 100 * 1024;
-pub const TAIL_UNFINISHED_PARTS: usize = 2;
 pub const REF_GUARDRAIL_DIVISOR: f64 = 4.0;
 pub const REMAINING_EXEMPT_SECS: f64 = 15.0;
 
@@ -96,7 +90,6 @@ pub(crate) struct SlowCheckInput {
     pub slow_speed_bytes: u64,
     pub allow_too_slow: bool,
     pub ref_speed_bps: f64,
-    pub unfinished_parts: usize,
 }
 
 pub(crate) fn stall_threshold(expected: Option<u64>, current_bytes: u64) -> u64 {
@@ -107,10 +100,7 @@ pub(crate) fn stall_threshold(expected: Option<u64>, current_bytes: u64) -> u64 
 }
 
 pub(crate) fn evaluate_slow_cutoff(input: SlowCheckInput) -> Option<&'static str> {
-    if input.slow_speed_bytes == 0 || !input.allow_too_slow {
-        return None;
-    }
-    if input.net_wait < TAIL_WINDOW {
+    if input.slow_speed_bytes == 0 || !input.allow_too_slow || input.net_wait < SLOW_WINDOW {
         return None;
     }
     let speed = input.received_bytes as f64 / input.net_wait.as_secs_f64();
@@ -126,23 +116,15 @@ pub(crate) fn evaluate_slow_cutoff(input: SlowCheckInput) -> Option<&'static str
             return None;
         }
     }
-    if input.unfinished_parts > 0
-        && input.unfinished_parts <= TAIL_UNFINISHED_PARTS
-        && speed < TAIL_MIN_SPEED as f64
-    {
-        return Some("under 100 KiB/s in tail mode");
+    if speed < input.slow_speed_bytes as f64 {
+        return Some("under slow speed limit for 20 s");
     }
-    if input.net_wait >= SLOW_WINDOW {
-        if speed < input.slow_speed_bytes as f64 {
-            return Some("under slow speed limit for 20 s");
-        }
-        if input
-            .expected_bytes
-            .is_some_and(|total| total > LARGE_PART_BYTES)
-            && speed < LARGE_PART_MIN_SPEED as f64
-        {
-            return Some("under 100 KiB/s for 20 s on >10 MiB part");
-        }
+    if input
+        .expected_bytes
+        .is_some_and(|total| total > LARGE_PART_BYTES)
+        && speed < LARGE_PART_MIN_SPEED as f64
+    {
+        return Some("under 100 KiB/s for 20 s on >10 MiB part");
     }
     None
 }
@@ -150,7 +132,7 @@ pub(crate) fn evaluate_slow_cutoff(input: SlowCheckInput) -> Option<&'static str
 pub struct NetworkInsightStream<S> {
     inner: S,
     insight: Arc<Mutex<InsightItem>>,
-    network_bytes: Arc<AtomicU64>,
+    network_bytes: u64,
     response_received_time: tokio::time::Instant,
     /// Sanitized, for [`ClassifiedNetworkError`].
     url: String,
@@ -170,11 +152,9 @@ pub struct NetworkInsightStream<S> {
     slow_speed_bytes: u64,
     allow_too_slow: bool,
     active_guard: Option<crate::ipc::download::ActiveStreamGuard>,
-    completed_recorded: bool,
 
     // Timer driving stall/slow detection even when inner read hangs in Pending
     health_timer: Pin<Box<tokio::time::Sleep>>,
-    timer_deadline: Option<tokio::time::Instant>,
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for NetworkInsightStream<S> {
@@ -194,13 +174,10 @@ impl<S: AsyncRead + Unpin> AsyncRead for NetworkInsightStream<S> {
                     if let Some(since) = self.waiting_since.take() {
                         self.net_wait += now.saturating_duration_since(since);
                     }
-                    self.timer_deadline = None;
                     let bytes_read = buf.filled().len() - before_len;
                     if bytes_read > 0 {
-                        let total_bytes = self
-                            .network_bytes
-                            .fetch_add(bytes_read as u64, Ordering::Relaxed)
-                            + bytes_read as u64;
+                        self.network_bytes += bytes_read as u64;
+                        let total_bytes = self.network_bytes;
 
                         if let Ok(mut insight) = self.insight.try_lock() {
                             insight.size = total_bytes as u32;
@@ -225,7 +202,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for NetworkInsightStream<S> {
                             self.record_completed(total_bytes);
                         }
                     } else if capacity > 0 {
-                        let received = self.network_bytes.load(Ordering::Relaxed);
+                        let received = self.network_bytes;
                         if let Some(expected) = self.expected.filter(|&n| received < n) {
                             let cause = format!("body ended at {received} of {expected} bytes");
                             return Poll::Ready(Err(
@@ -241,14 +218,13 @@ impl<S: AsyncRead + Unpin> AsyncRead for NetworkInsightStream<S> {
                     if let Some(since) = self.waiting_since.take() {
                         self.net_wait += now.saturating_duration_since(since);
                     }
-                    self.timer_deadline = None;
                     let failure = net_failure::classify(&e, Phase::Body);
                     return Poll::Ready(Err(self.fail(failure, Box::new(e))));
                 }
                 Poll::Pending => {
                     let since = *self.waiting_since.get_or_insert(now);
                     let current_wait = self.net_wait + now.saturating_duration_since(since);
-                    let total_bytes = self.network_bytes.load(Ordering::Relaxed);
+                    let total_bytes = self.network_bytes;
                     self.sync_active_stats(total_bytes, current_wait);
 
                     if let Some((failure, cause)) =
@@ -256,7 +232,6 @@ impl<S: AsyncRead + Unpin> AsyncRead for NetworkInsightStream<S> {
                     {
                         self.net_wait = current_wait;
                         self.waiting_since = None;
-                        self.timer_deadline = None;
                         return Poll::Ready(Err(self.fail(failure, cause.into())));
                     }
 
@@ -265,15 +240,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for NetworkInsightStream<S> {
                         .saturating_sub(current_wait)
                         .max(Duration::from_millis(1));
                     let deadline = now + delta;
-                    if self.timer_deadline != Some(deadline) {
+                    if self.health_timer.deadline() != deadline {
                         self.health_timer.as_mut().reset(deadline);
-                        self.timer_deadline = Some(deadline);
                     }
                     match self.health_timer.as_mut().poll(cx) {
-                        Poll::Ready(()) => {
-                            self.timer_deadline = None;
-                            continue;
-                        }
+                        Poll::Ready(()) => continue,
                         Poll::Pending => return Poll::Pending,
                     }
                 }
@@ -309,7 +280,7 @@ impl<S> NetworkInsightStream<S> {
         Self {
             inner: stream,
             insight,
-            network_bytes: Arc::new(AtomicU64::new(0)),
+            network_bytes: 0,
             response_received_time,
             url,
             expected,
@@ -320,9 +291,7 @@ impl<S> NetworkInsightStream<S> {
             slow_speed_bytes: health.slow_speed_bytes,
             allow_too_slow: health.allow_too_slow,
             active_guard,
-            completed_recorded: false,
             health_timer: Box::pin(tokio::time::sleep(STALL_WINDOW)),
-            timer_deadline: None,
         }
     }
 
@@ -333,10 +302,6 @@ impl<S> NetworkInsightStream<S> {
     }
 
     fn record_completed(&mut self, total_bytes: u64) {
-        if self.completed_recorded {
-            return;
-        }
-        self.completed_recorded = true;
         if let Some(guard) = self.active_guard.take() {
             guard.session().record_completed_part(
                 total_bytes,
@@ -348,13 +313,12 @@ impl<S> NetworkInsightStream<S> {
 
     fn next_health_check_wait(&self, current_wait: Duration) -> Duration {
         let stall_at = self.stall_window_start_wait + STALL_WINDOW;
-        if self.slow_speed_bytes > 0 && self.allow_too_slow && self.active_guard.is_some() {
-            let slow_at = if current_wait < TAIL_WINDOW {
-                TAIL_WINDOW
-            } else {
-                Duration::from_secs(current_wait.as_secs() + 1)
-            };
-            stall_at.min(slow_at)
+        if current_wait < SLOW_WINDOW
+            && self.slow_speed_bytes > 0
+            && self.allow_too_slow
+            && self.active_guard.is_some()
+        {
+            stall_at.min(SLOW_WINDOW)
         } else {
             stall_at
         }
@@ -370,7 +334,7 @@ impl<S> NetworkInsightStream<S> {
         if let Ok(mut insight) = self.insight.try_lock() {
             insight.error = Some(failure.tag.clone());
             insight.time = self.response_received_time.elapsed().as_millis() as u32;
-            insight.size = self.network_bytes.load(Ordering::Relaxed) as u32;
+            insight.size = self.network_bytes as u32;
         }
         std::io::Error::other(ClassifiedNetworkError {
             failure,
@@ -399,12 +363,11 @@ impl<S> NetworkInsightStream<S> {
             self.stall_window_start_bytes = current_bytes;
         }
 
-        // 2. DOWNLOAD_TOO_SLOW detection (regular, >10 MiB, tail mode)
+        // 2. DOWNLOAD_TOO_SLOW detection (regular, >10 MiB)
         let Some(guard) = &self.active_guard else {
             return None;
         };
         let ref_speed_bps = guard.session().reference_speed();
-        let unfinished_parts = guard.session().unfinished_parts();
         if let Some(reason) = evaluate_slow_cutoff(SlowCheckInput {
             net_wait,
             received_bytes: current_bytes,
@@ -412,7 +375,6 @@ impl<S> NetworkInsightStream<S> {
             slow_speed_bytes: self.slow_speed_bytes,
             allow_too_slow: self.allow_too_slow,
             ref_speed_bps,
-            unfinished_parts,
         }) {
             return Some((NetFailure::too_slow(), reason));
         }
@@ -1610,7 +1572,6 @@ mod tests {
             slow_speed_bytes: 30 * 1024,
             allow_too_slow: true,
             ref_speed_bps: 1024.0 * 1024.0, // 1 MiB/s -> guardrail ref/4 = 256 KiB/s
-            unfinished_parts: 5,
         };
 
         assert!(evaluate_slow_cutoff(base).is_some());
@@ -1623,7 +1584,6 @@ mod tests {
         assert!(evaluate_slow_cutoff(SlowCheckInput {
             slow_speed_bytes: 0,
             expected_bytes: Some(20 * 1024 * 1024),
-            unfinished_parts: 1,
             ..base
         })
         .is_none());
@@ -1631,7 +1591,6 @@ mod tests {
         assert!(evaluate_slow_cutoff(SlowCheckInput {
             allow_too_slow: false,
             expected_bytes: Some(20 * 1024 * 1024),
-            unfinished_parts: 1,
             ..base
         })
         .is_none());
@@ -1676,20 +1635,6 @@ mod tests {
         })
         .is_none());
 
-        let tail = SlowCheckInput {
-            net_wait: Duration::from_secs(10),
-            received_bytes: 10 * 60 * 1024, // 60 KiB/s
-            expected_bytes: Some(5 * 1024 * 1024),
-            unfinished_parts: 2,
-            ..base
-        };
-        assert!(evaluate_slow_cutoff(tail).is_some());
-        assert!(evaluate_slow_cutoff(SlowCheckInput {
-            unfinished_parts: 3,
-            ..tail
-        })
-        .is_none());
-
         assert_eq!(stall_threshold(Some(100_000), 10_000), 5 * 1024);
         assert_eq!(stall_threshold(Some(4_000), 1_000), 3_000);
         assert_eq!(stall_threshold(Some(4_000), 4_000), 0);
@@ -1707,13 +1652,11 @@ mod tests {
             prefetch_bytes: 0,
             slow_speed_bytes: 30 * 1024,
             max_retries: 2,
-            total_parts: 5,
         });
         let ctx = crate::ipc::download::context(
             &crate::ipc::download::Job {
                 session: id.clone(),
                 large: true,
-                part_delta: 0,
             },
             false,
         )

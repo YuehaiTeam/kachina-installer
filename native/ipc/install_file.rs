@@ -80,7 +80,7 @@ impl InstallFileSource {
         matches!(self, Self::Local { .. })
     }
 
-    pub(crate) fn part_count(&self) -> usize {
+    fn part_count(&self) -> usize {
         match self {
             Self::Sliced { parts, .. } => parts.len(),
             Self::Url { .. } => 1,
@@ -1281,7 +1281,6 @@ pub async fn ipc_install_multichunk_stream(
     .await?;
     let insight = Some(insight_handle.clone());
     let results = run_multichunk_stream(&chunks, reporters, reader, &insight).await?;
-    super::download::mark_job_part_completed();
     let insight = insight_handle.lock().unwrap().clone();
     Ok(MultichunkResult { results, insight })
 }
@@ -1988,13 +1987,11 @@ mod tests {
             prefetch_bytes: 0,
             slow_speed_bytes: crate::session::download_plan::DEFAULT_SLOW_SPEED_BYTES,
             max_retries: 2,
-            total_parts: 1,
         });
         let ctx = super::super::download::context(
             &super::super::download::Job {
                 session: id.clone(),
                 large: false,
-                part_delta: 0,
             },
             true,
         )
