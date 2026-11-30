@@ -186,7 +186,6 @@ async fn run_op_with_ui(
                     .into_owned(),
                 slow_speed_bytes: crate::session::download_plan::DEFAULT_SLOW_SPEED_BYTES,
                 max_retries: crate::session::download_plan::DEFAULT_MAX_RETRIES,
-                total_parts: 1,
             }),
             progress_noop(),
         )
@@ -195,7 +194,6 @@ async fn run_op_with_ui(
             crate::ipc::download::Job {
                 session: session.clone(),
                 large: true,
-                part_delta: 0,
             },
             Box::new(op),
         );
@@ -2363,7 +2361,6 @@ async fn install_files(
         small_limit,
         "download plan limits"
     );
-    let total_parts = planned_network_parts(tasks, source_ctx, hash_key);
     run_op(
         mgr,
         settings.elevate,
@@ -2377,7 +2374,6 @@ async fn install_files(
             dl_dir: staging.dl_dir().to_string_lossy().into_owned(),
             slow_speed_bytes: source_ctx.policy.slow_speed_bytes,
             max_retries: source_ctx.policy.max_retries,
-            total_parts,
         }),
         progress_noop(),
     )
@@ -2409,7 +2405,6 @@ async fn install_files(
             job: crate::ipc::download::Job {
                 session: session.clone(),
                 large: task_bytes(task) >= threshold,
-                part_delta: 0,
             },
             ids,
         };
@@ -2584,66 +2579,6 @@ fn collect_ops<T>(results: impl IntoIterator<Item = anyhow::Result<T>>) -> anyho
     }
 }
 
-fn planned_index_parts(name: &str, ctx: &SourceCtx) -> usize {
-    if let Some(entry) = ctx.find(name).filter(|e| e.size > 0) {
-        ctx.policy
-            .split_bounded(
-                super::download_plan::Range {
-                    start: entry.offset as u64,
-                    len: entry.size as u64,
-                },
-                ctx.merge_windows.as_deref(),
-            )
-            .len()
-            .max(1)
-    } else {
-        1
-    }
-}
-
-fn planned_file_parts(plan: &FilePlan, ctx: &SourceCtx, hash_key: HashKey) -> usize {
-    match &plan.source {
-        FileSource::Embedded(_) => 0,
-        FileSource::Hybrid { patch, .. } | FileSource::Patch(patch) => {
-            let hash = hash_of_item(&plan.item, hash_key);
-            hash.as_deref()
-                .and_then(|h| diff_name(patch, h, hash_key))
-                .map(|name| planned_index_parts(&name, ctx))
-                .or_else(|| hash.as_deref().map(|h| planned_index_parts(h, ctx)))
-                .unwrap_or(1)
-        }
-        FileSource::Whole => hash_of_item(&plan.item, hash_key)
-            .as_deref()
-            .map(|h| planned_index_parts(h, ctx))
-            .unwrap_or(1),
-    }
-}
-
-fn planned_network_parts(tasks: &[InstallTask], ctx: &SourceCtx, hash_key: HashKey) -> usize {
-    let mut total = 0usize;
-    for task in tasks {
-        match task {
-            InstallTask::Merged { .. } => total += 1,
-            InstallTask::Single(plan) => total += planned_file_parts(plan, ctx, hash_key),
-        }
-    }
-    total
-}
-
-fn op_network_parts(op: &IpcOperation) -> usize {
-    match op {
-        IpcOperation::InstallFile(args) => match &args.mode {
-            InstallFileMode::Direct(s) | InstallFileMode::Patch { source: s, .. } => {
-                s.part_count()
-            }
-            InstallFileMode::HybridPatch { diff, source, .. } => {
-                diff.part_count() + source.part_count()
-            }
-        },
-        _ => 0,
-    }
-}
-
 fn is_fatal_local_err(err: &anyhow::Error) -> bool {
     matches!(
         extract(err),
@@ -2680,30 +2615,6 @@ async fn fallback_merged_files(
     merged_used: Option<u8>,
 ) -> anyhow::Result<IpcOperation> {
     let max_retries = source_ctx.policy.max_retries;
-    let planned_total: usize = failed
-        .iter()
-        .filter_map(|chunk| files.get(chunk.index))
-        .map(|file| {
-            let plan = FilePlan {
-                item: file.item.clone(),
-                source: FileSource::Whole,
-            };
-            planned_file_parts(&plan, source_ctx, hash_key)
-        })
-        .sum();
-    let pre_delta = planned_total as i32 - i32::from(merged_used.is_none());
-    if pre_delta != 0 {
-        let mut job = handle.job.clone();
-        job.part_delta = pre_delta;
-        run_op(
-            mgr,
-            settings.elevate,
-            IpcOperation::Download(job, Box::new(IpcOperation::Ping)),
-            progress_noop(),
-        )
-        .await?;
-    }
-
     let mut last = None;
     for chunk in failed {
         if has_error.load(Ordering::Relaxed) {
@@ -2759,37 +2670,6 @@ async fn fallback_merged_files(
 }
 
 #[allow(clippy::too_many_arguments)] // independent session values; a context struct would not change the call
-async fn build_with_resolve_retry(
-    settings: &Settings,
-    plan: &FilePlan,
-    hash_key: HashKey,
-    source_ctx: &SourceCtx,
-    staging: &Staging,
-    selection: SourceSelection,
-    initial_used: u8,
-) -> anyhow::Result<IpcOperation> {
-    let max_retries = source_ctx.policy.max_retries;
-    let mut used = initial_used;
-    loop {
-        match build_install_op(
-            settings, plan, hash_key, source_ctx, staging, selection, used,
-        )
-        .await
-        {
-            Ok(op) => return Ok(op),
-            Err(err) if is_cancelled(&err) || used >= max_retries => return Err(err),
-            Err(err) => {
-                used += 1;
-                tracing::warn!(
-                    "resolve install source failed for {}, retry {used}/{max_retries}: {err:#}",
-                    plan.item.file_name
-                );
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)] // independent session values; a context struct would not change the call
 async fn install_one(
     settings: &Settings,
     plan: &FilePlan,
@@ -2802,17 +2682,37 @@ async fn install_one(
 ) -> anyhow::Result<IpcOperation> {
     let item = &plan.item;
     let file_name = item.file_name.clone();
+    let max_retries = source_ctx.policy.max_retries;
     let mut selection = SourceSelection::Planned;
     let mut used = initial_used;
     let mut first_op = None;
-    let mut prev_parts = planned_file_parts(plan, source_ctx, hash_key);
 
     loop {
-        let ipc = match build_with_resolve_retry(
-            settings, plan, hash_key, source_ctx, staging, selection, used,
-        )
-        .await
-        {
+        let mut resolve_used = used;
+        let resolved = loop {
+            match build_install_op(
+                settings,
+                plan,
+                hash_key,
+                source_ctx,
+                staging,
+                selection,
+                resolve_used,
+            )
+            .await
+            {
+                Ok(op) => break Ok(op),
+                Err(err) if is_cancelled(&err) || resolve_used >= max_retries => break Err(err),
+                Err(err) => {
+                    resolve_used += 1;
+                    tracing::warn!(
+                        "resolve install source failed for {}, retry {resolve_used}/{max_retries}: {err:#}",
+                        plan.item.file_name
+                    );
+                }
+            }
+        };
+        let ipc = match resolved {
             Ok(ipc) => ipc,
             Err(err) if is_cancelled(&err) => return Err(err),
             Err(err) => {
@@ -2830,9 +2730,6 @@ async fn install_one(
         if first_op.is_none() {
             first_op = Some(ipc.clone());
         }
-        let current_parts = op_network_parts(&ipc);
-        let part_delta = current_parts as i32 - prev_parts as i32;
-        prev_parts = current_parts;
 
         if let Some(handle) = &handle {
             handle.prepare(&ipc);
@@ -2854,12 +2751,10 @@ async fn install_one(
         );
 
         let result = if let Some(handle) = handle.clone() {
-            let mut job = handle.job.clone();
-            job.part_delta = part_delta;
             run_download_op(
                 mgr,
                 settings.elevate,
-                IpcOperation::Download(job, Box::new(ipc)),
+                IpcOperation::Download(handle.job.clone(), Box::new(ipc)),
                 source_ctx,
                 mode,
                 handle.callback(),
@@ -4527,7 +4422,6 @@ mod tests {
             job: crate::ipc::download::Job {
                 session: "test".into(),
                 large: true,
-                part_delta: 0,
             },
         };
         let first = handle.callback();
@@ -4605,7 +4499,6 @@ mod tests {
             job: crate::ipc::download::Job {
                 session: "test".into(),
                 large: true,
-                part_delta: 0,
             },
         };
         let merged_handle = ProgressHandle {
@@ -4614,7 +4507,6 @@ mod tests {
             job: crate::ipc::download::Job {
                 session: "test".into(),
                 large: false,
-                part_delta: 0,
             },
         };
         let single_cb = single_handle.callback();
@@ -5127,7 +5019,6 @@ mod tests {
                         prefetch_bytes: 0,
                         slow_speed_bytes: ctx.policy.slow_speed_bytes,
                         max_retries,
-                        total_parts: 1,
                     }),
                     progress_noop(),
                 )
@@ -5142,7 +5033,6 @@ mod tests {
                     job: crate::ipc::download::Job {
                         session: session_id.clone(),
                         large: true,
-                        part_delta: 0,
                     },
                 };
                 let mut resolving = Box::pin(resolve_in_windows(&mgr, &ctx));
@@ -5203,7 +5093,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fallback_merged_files_preregisters_all_members_before_first_request() {
+    async fn fallback_merged_files_fetches_only_failed_members_sliced_by_policy() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let mut seed = 0x5EED_CAFEu64;
@@ -5247,15 +5137,12 @@ mod tests {
         assert!(file_positions[1].size > 2500 && file_positions[1].size <= 5000);
         let blob = Arc::new(blob);
 
-        for (merged_used, initial_unfinished) in [(Some(0u8), 0usize), (None, 1usize)] {
+        for merged_used in [Some(0u8), None] {
             let session_id = uuid::Uuid::new_v4().to_string();
-            let observed_unfinished = Arc::new(Mutex::new(Vec::<usize>::new()));
             let requested_ranges = Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}/pkg.exe", listener.local_addr().unwrap());
             let blob_srv = blob.clone();
-            let sid_srv = session_id.clone();
-            let obs_srv = observed_unfinished.clone();
             let ranges_srv = requested_ranges.clone();
             let server = tokio::spawn(async move {
                 loop {
@@ -5263,8 +5150,6 @@ mod tests {
                         break;
                     };
                     let blob = blob_srv.clone();
-                    let sid = sid_srv.clone();
-                    let obs = obs_srv.clone();
                     let ranges = ranges_srv.clone();
                     tokio::spawn(async move {
                         let mut head = Vec::new();
@@ -5274,9 +5159,6 @@ mod tests {
                             } else {
                                 return;
                             }
-                        }
-                        if let Some(rem) = crate::ipc::download::session_unfinished_parts(&sid) {
-                            obs.lock().unwrap().push(rem);
                         }
                         let head = String::from_utf8(head).unwrap().to_lowercase();
                         let range = head
@@ -5299,7 +5181,7 @@ mod tests {
             });
 
             let base = crate::fs::staging::scratch_file(&format!(
-                "kachina-q104-{}",
+                "kachina-fallback-{}",
                 uuid::Uuid::new_v4()
             ));
             let install = base.join("app");
@@ -5336,7 +5218,6 @@ mod tests {
                     prefetch_bytes: 0,
                     slow_speed_bytes: ctx.policy.slow_speed_bytes,
                     max_retries: ctx.policy.max_retries,
-                    total_parts: initial_unfinished,
                 }),
                 progress_noop(),
             )
@@ -5357,7 +5238,6 @@ mod tests {
                 job: crate::ipc::download::Job {
                     session: session_id.clone(),
                     large: false,
-                    part_delta: 0,
                 },
             };
             let has_error = AtomicBool::new(false);
@@ -5394,7 +5274,6 @@ mod tests {
                     r = &mut work => break r,
                 }
             };
-            let final_unfinished = crate::ipc::download::session_unfinished_parts(&session_id);
             let _ = run_op(
                 &mgr,
                 false,
@@ -5403,15 +5282,14 @@ mod tests {
             )
             .await;
             server.abort();
-            let _ = std::fs::remove_dir_all(&base);
 
             res.unwrap();
-            let seen = observed_unfinished.lock().unwrap().clone();
-            assert_eq!(
-                seen,
-                vec![3, 2, 1],
-                "merged_used={merged_used:?}: all planned fallback parts must be preregistered before first request"
-            );
+            for &idx in failed_indices {
+                assert_eq!(
+                    std::fs::read(staging.new_path(&file_positions[idx].item.file_name)).unwrap(),
+                    payloads[idx]
+                );
+            }
             let ranges = requested_ranges.lock().unwrap().clone();
             assert_eq!(ranges.len(), 3);
             if merged_used.is_some() {
@@ -5423,7 +5301,7 @@ mod tests {
                     "succeeded member 0 must not be requested during fallback, got {ranges:?}"
                 );
             }
-            assert_eq!(final_unfinished, Some(0));
+            let _ = std::fs::remove_dir_all(&base);
         }
     }
 }

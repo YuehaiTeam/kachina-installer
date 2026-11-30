@@ -136,7 +136,6 @@ pub async fn run_opr(
         IpcOperation::Download(job, operation) => {
             let network = match &*operation {
                 IpcOperation::InstallFile(args) => args.mode.uses_network(),
-                IpcOperation::Ping => false,
                 _ => true,
             };
             let ctx = super::download::context(&job, network)?;

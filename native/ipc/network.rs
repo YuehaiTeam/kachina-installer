@@ -239,13 +239,11 @@ mod tests {
             prefetch_bytes: 0,
             slow_speed_bytes: crate::session::download_plan::DEFAULT_SLOW_SPEED_BYTES,
             max_retries: crate::session::download_plan::DEFAULT_MAX_RETRIES,
-            total_parts: 1,
         });
         let context = super::super::download::context(
             &super::super::download::Job {
                 session: id.clone(),
                 large: true,
-                part_delta: 0,
             },
             false,
         )
