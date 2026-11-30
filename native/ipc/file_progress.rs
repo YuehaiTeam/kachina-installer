@@ -72,6 +72,15 @@ impl Reporter {
             state.snapshot.work_total = state.snapshot.work_total.max(state.snapshot.completed);
         });
     }
+    /// Resets the current file's visible progress to zero for a whole-file retry
+    /// while keeping `processed` monotonic and advancing `sequence`.
+    pub fn reset(&self) {
+        self.update(|state| {
+            state.base = 0;
+            state.done = 0;
+            state.snapshot.completed = 0;
+        });
+    }
     pub fn finish(&self) {
         self.update(|state| state.snapshot.finished = true);
     }

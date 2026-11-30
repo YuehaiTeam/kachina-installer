@@ -7,7 +7,8 @@ use serde_json::Value;
 
 use crate::dfs::{
     create_dfs2_session, end_dfs2_session, get_dfs2_batch_chunk_urls, get_dfs2_metadata,
-    get_http_with_range, solve_dfs2_challenge, Dfs2Data, Dfs2SessionInsights, InsightItem,
+    get_http_with_range, solve_dfs2_challenge, Dfs2Data, Dfs2SessionInsights, Dfs2SessionStatus,
+    InsightItem,
 };
 use crate::pack_format::{parse_index, parse_pack_layout, read_tlv, Embedded};
 use crate::session::plan::HashKey;
@@ -990,7 +991,7 @@ async fn create_dfs2_session_once(
     Err(anyhow!("failed to create session after 3 challenge attempts").attach(NO_DOWNLOAD_NODE))
 }
 
-pub async fn cleanup_dfs2(ctx: &mut SourceCtx) {
+pub async fn cleanup_dfs2(ctx: &mut SourceCtx, status: Dfs2SessionStatus) {
     let insights = ctx.insight_snapshot();
     let payload = if insights.is_empty() {
         None
@@ -1000,13 +1001,13 @@ pub async fn cleanup_dfs2(ctx: &mut SourceCtx) {
         })
     };
     if let Some(session) = ctx.dfs2.take() {
-        tracing::info!("Ending DFS2 session: {}", session.session_id);
+        tracing::info!("Ending DFS2 session: {} ({status:?})", session.session_id);
         let session_api = format!(
             "{}/session/{}/{}",
             session.base_url, session.session_id, session.res_id
         );
         let started = std::time::Instant::now();
-        if let Err(err) = end_dfs2_session(session_api, payload).await {
+        if let Err(err) = end_dfs2_session(session_api, payload, Some(status)).await {
             tracing::warn!(
                 "end dfs2 session failed after {:?}: {err}",
                 started.elapsed()
