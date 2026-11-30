@@ -2662,7 +2662,7 @@ fn is_fatal_local_err(err: &anyhow::Error) -> bool {
 enum SourceSelection {
     /// Use the planned source (`Embedded` / `Hybrid` / `Patch` / `Whole`).
     Planned,
-    /// Switch to the online whole file (still sliced normally per `Policy`).
+    /// Fetch the online whole file, sliced per `Policy`.
     WholeOnline,
 }
 
@@ -3047,7 +3047,7 @@ fn failed_chunks(
 
 /// The operation for `plan`'s source; with `SourceSelection::WholeOnline`, and
 /// when the planned diff cannot be resolved, the whole file is fetched instead
-/// and sliced normally according to `Policy`. An embedded file is read from the
+/// and sliced per `Policy`. An embedded file is read from the
 /// package whenever the session installs the local package or has no URL for
 /// its range.
 async fn build_install_op(
@@ -4620,7 +4620,6 @@ mod tests {
         let single_cb = single_handle.callback();
         let merged_cb = merged_handle.callback();
 
-        // Single file finishes first; only the merged group remains active.
         let single_rep = crate::ipc::file_progress::Reporter::new(1000, single_cb);
         single_rep.segment();
         single_rep.bytes(1000);
@@ -4643,7 +4642,6 @@ mod tests {
         let rep1 = make_merged_rep(1, 500);
         let rep2 = make_merged_rep(2, 200);
 
-        // Opening segment activates the merged group at 0/1000.
         rep0.segment();
         {
             let view = prog.lock().unwrap().render();
@@ -4654,7 +4652,6 @@ mod tests {
             assert_eq!((sum.done, sum.total), (1000, Some(2000)));
         }
 
-        // Streaming advances chunk 0 and starts chunk 1 simultaneously; still 1 aggregated entry.
         rep0.bytes(300);
         rep1.segment();
         rep1.bytes(250);
@@ -4666,7 +4663,6 @@ mod tests {
             assert_eq!((sum.done, sum.total), (1550, Some(2000)));
         }
 
-        // Complete all members: summary.done == summary.total and active list clears.
         rep0.finish();
         rep1.bytes(500);
         rep1.finish();
@@ -4819,7 +4815,7 @@ mod tests {
                         continue;
                     };
                     most_parts = most_parts.max(parts.len());
-                    // Switching from patch to whole still slices large files per Policy.
+                    // Switching from patch to whole slices large files per Policy.
                     if selection == SourceSelection::WholeOnline && plan.item.size >= 2 * MIB as u64
                     {
                         assert!(
@@ -5210,7 +5206,16 @@ mod tests {
     async fn fallback_merged_files_preregisters_all_members_before_first_request() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let payloads: Vec<Vec<u8>> = (0..3u8).map(|i| vec![0x30 + i; 4096]).collect();
+        let mut seed = 0x5EED_CAFEu64;
+        let incompressible: Vec<u8> = (0..4096)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed as u8
+            })
+            .collect();
+        let payloads = [vec![0x30u8; 4096], incompressible, vec![0x32u8; 4096]];
         let mut blob = Vec::new();
         let mut embedded = Vec::new();
         let mut file_positions = Vec::new();
@@ -5238,16 +5243,20 @@ mod tests {
                 size: packed.len(),
             });
         }
+        // Member 1's compressed payload exceeds the Some-branch policy.upper (2048) so it splits into 2 parts.
+        assert!(file_positions[1].size > 2500 && file_positions[1].size <= 5000);
         let blob = Arc::new(blob);
 
         for (merged_used, initial_unfinished) in [(Some(0u8), 0usize), (None, 1usize)] {
             let session_id = uuid::Uuid::new_v4().to_string();
             let observed_unfinished = Arc::new(Mutex::new(Vec::<usize>::new()));
+            let requested_ranges = Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}/pkg.exe", listener.local_addr().unwrap());
             let blob_srv = blob.clone();
             let sid_srv = session_id.clone();
             let obs_srv = observed_unfinished.clone();
+            let ranges_srv = requested_ranges.clone();
             let server = tokio::spawn(async move {
                 loop {
                     let Ok((mut socket, _)) = listener.accept().await else {
@@ -5256,6 +5265,7 @@ mod tests {
                     let blob = blob_srv.clone();
                     let sid = sid_srv.clone();
                     let obs = obs_srv.clone();
+                    let ranges = ranges_srv.clone();
                     tokio::spawn(async move {
                         let mut head = Vec::new();
                         while !head.ends_with(b"\r\n\r\n") {
@@ -5276,6 +5286,7 @@ mod tests {
                         let (s, e) = range.split_once('-').unwrap();
                         let start: usize = s.parse().unwrap();
                         let end: usize = e.parse().unwrap();
+                        ranges.lock().unwrap().push((start, end));
                         let resp = format!(
                             "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             blob.len(),
@@ -5300,10 +5311,15 @@ mod tests {
 
             let mut ctx = SourceCtx::from_embedded(&embedded);
             ctx.parsed = Some(parse_source(&url).unwrap());
+            let (upper, maximum) = if merged_used.is_some() {
+                (2048, 2500)
+            } else {
+                (1024 * 1024, 1024 * 1024)
+            };
             ctx.policy = crate::session::download_plan::Policy {
                 lower: 1024,
-                upper: 1024 * 1024,
-                maximum: 1024 * 1024,
+                upper,
+                maximum,
                 concurrency: 4,
                 slow_speed_bytes: 30 * 1024,
                 max_retries: 2,
@@ -5345,8 +5361,14 @@ mod tests {
                 },
             };
             let has_error = AtomicBool::new(false);
-            let failed: Vec<FailedChunk> = (0..3)
-                .map(|index| FailedChunk {
+            let failed_indices: &[usize] = if merged_used.is_some() {
+                &[1, 2]
+            } else {
+                &[0, 1, 2]
+            };
+            let failed: Vec<FailedChunk> = failed_indices
+                .iter()
+                .map(|&index| FailedChunk {
                     index,
                     decode_failure: false,
                     error: None,
@@ -5388,8 +5410,19 @@ mod tests {
             assert_eq!(
                 seen,
                 vec![3, 2, 1],
-                "merged_used={merged_used:?}: all 3 members must be preregistered before member 0 starts"
+                "merged_used={merged_used:?}: all planned fallback parts must be preregistered before first request"
             );
+            let ranges = requested_ranges.lock().unwrap().clone();
+            assert_eq!(ranges.len(), 3);
+            if merged_used.is_some() {
+                let ok_end = file_positions[0].offset + file_positions[0].size;
+                assert!(
+                    ranges
+                        .iter()
+                        .all(|&(start, end)| end < file_positions[0].offset || start >= ok_end),
+                    "succeeded member 0 must not be requested during fallback, got {ranges:?}"
+                );
+            }
             assert_eq!(final_unfinished, Some(0));
         }
     }

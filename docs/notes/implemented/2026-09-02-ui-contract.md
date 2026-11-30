@@ -35,15 +35,14 @@ pub struct UiState {
     pub needs_elevate: bool,
     pub cdk: CdkStatus,              // Idle | Checking | Ok | Invalid(Coded)，serde tag = "kind"
     pub theme: Theme,                // None | Image | Css | Html
-    pub pending: Option<Prompt>,     // 有值即显示模态确认
 }
 
 pub struct Progress { sub_step: u32, percent: f64, stage: &'static str, subject: Option<String>, done: Option<u64>, total: Option<u64> }
-pub struct Prompt { id: String, kind: &'static str, items: Vec<String>, params: BTreeMap<&'static str, String> }
+pub struct Prompt { kind: &'static str, items: Vec<String>, params: BTreeMap<&'static str, String> }
 
 pub enum Intent {
     SetPath { path }, SetSource { uri }, SetCreateLnk { value }, SetDeleteUserData { value }, SetCdk { cdk },
-    Start, Cancel, Answer { id, ok }, Dismiss, Launch, Advanced, Close,
+    Start, Cancel, Dismiss, Launch, Advanced, Close,
 }
 ```
 
@@ -54,14 +53,14 @@ pub enum Intent {
 ### 传输
 
 - Rust → WebView：事件 `ui-state`，payload 为完整 `UiState`，经 `HostHandle::emit`。
-- WebView → Rust：命令 `intent`，参数为 `Intent`。bridge 命令面为：`intent`、`pick_path`（弹系统目录选择框并返回路径；空目录 / 非空目录追加应用名子目录的判断在 Rust 的 `installer::apply_path_choice`，与 native 共用）、`error_dialog`、`task_dialog`、`launch`、`launch_and_exit`、`log` / `warn` / `error`、`window_show` / `window_close` / `window_minimize` / `window_set_title` / `window_set_decorations`、`frontend_ready`、`get_ui_state`（返回当前完整 `UiState`，无会话时为 `null`），以及插件宿主的 `plugin_host_ready` / `answer_session_plugin` / `http_get_request`。`get_installer_config`、`select_dir`、`start_install`、`start_uninstall`、`answer_session_prompt`、`read_uninstall_metadata`、`wincred_*`、`get_mirrorc_status` 不存在。
+- WebView → Rust：命令 `intent`，参数为 `Intent`。bridge 命令面为：`intent`、`pick_path`（弹系统目录选择框并返回路径；空目录 / 非空目录追加应用名子目录的判断在 Rust 的 `installer::apply_path_choice`，与 native 共用）、`error_dialog`、`task_dialog`、`confirm_cancel`（原生 TaskDialog 取消确认）、`launch`、`launch_and_exit`、`log` / `warn` / `error`、`window_show` / `window_close` / `window_minimize` / `window_set_title` / `window_set_decorations`、`frontend_ready`、`get_ui_state`（返回当前完整 `UiState`，无会话时为 `null`），以及插件宿主的 `plugin_host_ready` / `answer_session_plugin` / `http_get_request`。`get_installer_config`、`select_dir`、`start_install`、`start_uninstall`、`answer_session_prompt`、`read_uninstall_metadata`、`wincred_*`、`get_mirrorc_status` 不存在。
 - bridge `on_message` 的 `Err` 分支发 `{ code, detail, subject, sid, event_id, insight }`：`code` 对取消与未挂码错误为 `null`，取消时 `detail` 为 `"cancelled"`；`event_id` 由 `TACommandError::report_if_needed` 在上报后回填。
 - native：`host/native.rs` 的 `loop { show_ready_page → finish_action }` 以 `UiState` 为输入、以 `Intent` 为输出；`Phase::Running` 由 `ProgressDialog` 渲染，`Phase::Done` 由 `show_finish` 渲染；`Intent::Advanced` 由宿主层切到 WebView。
 - silent：不渲染。`SilentUi::state` 对 `Phase::Failed` 写一行日志 `code: detail`（无 detail 时只有 code），`notify` 同形；退出码 1。
 
 ### 会话状态机
 
-`session/state.rs::UiSession::apply(Intent)` 是同步的：更新 `options`；`SetPath` / `SetSource` 之后经 `installer::probe_dir` 得到 `DirProbe { exists, empty, upgrade, writable, private }` 重算 `path`、`mode`、`needs_elevate`、`sources` 可见性（native 隐藏 `requires_webview` 的源）。`probe_dir` 同时是 `installer::inspect_dir` 的实现，可写性靠在目标目录（或最近的已存在祖先）创建并删除探针文件判定；`prefer-user` 策略下可写目录不提权。`SetCdk` 触发 Mirror酱 状态查询并读写凭据，结果反映在 `cdk`。`Start` 只做 CDK 门：源为 `mirrorc://` 且 `cdk != Ok` 时进入 `Failed(MIRRORC_CDK_MISSING)`。`Answer` 只清掉 id 匹配的 `pending`，不改 `phase`；`phase` 的 `Running → Done / Failed` 由 `run_install` / `run_uninstall` 的返回值决定。`Dismiss` 从 `Failed` 回 `Ready` 并保留 `options`。`Cancel` / `Launch` / `Advanced` / `Close` 在 `apply` 中为空操作，由宿主与 `session/commands.rs::handle_intent` 处理。
+`session/state.rs::UiSession::apply(Intent)` 是同步的：更新 `options`；`SetPath` / `SetSource` 之后经 `installer::probe_dir` 得到 `DirProbe { exists, empty, upgrade, writable, private }` 重算 `path`、`mode`、`needs_elevate`、`sources` 可见性（native 隐藏 `requires_webview` 的源）。`probe_dir` 同时是 `installer::inspect_dir` 的实现，可写性靠在目标目录（或最近的已存在祖先）创建并删除探针文件判定；`prefer-user` 策略下可写目录不提权。`SetCdk` 触发 Mirror酱 状态查询并读写凭据，结果反映在 `cdk`。`Start` 只做 CDK 门：源为 `mirrorc://` 且 `cdk != Ok` 时进入 `Failed(MIRRORC_CDK_MISSING)`。`phase` 的 `Running → Done / Failed` 由 `run_install` / `run_uninstall` 的返回值决定。`Dismiss` 从 `Failed` 回 `Ready` 并保留 `options`。`Cancel` / `Launch` / `Advanced` / `Close` 在 `apply` 中为空操作，由宿主与 `session/commands.rs::handle_intent` 处理。
 
 `run_install` / `run_uninstall` 接收 `base: &UiState`，进度以此为底只替换 `phase`；`GuiUi::state` 合并进 `GuiRuntime` 持有的会话时也只取 `phase`，`Ready` 期间的 `options` 不被进度推送覆盖。
 
@@ -72,7 +71,7 @@ pub enum Intent {
 ```rust
 pub trait SessionUi: Send + Sync {
     fn state(&self, state: &UiState);
-    async fn confirm(&self, prompt: Prompt) -> bool;      // 经 UiState.pending 呈现，等待 Answer
+    async fn confirm(&self, prompt: Prompt) -> bool;      // 经原生 TaskDialog 呈现确认框
     fn notify(&self, coded: &Coded);                      // 非致命错误，事件 ui-notice
     fn plugin_host(&self) -> Option<Arc<dyn PluginHost>>;
 }
@@ -152,7 +151,7 @@ bridge 暴露两层：`error_dialog({ code, detail, subject, sid, event_id })` �
 
 ### 主题槽位
 
-打包格式不变，`\0IMAGE` 槽位继续一槽多用，识别在 `session/commands.rs::apply_theme`：`RIFF….WEBP` 魔数为图片；`28 B5 2F FD` 为 zstd 帧，解开后首个非空白字符为 `<` 是 HTML、否则是 CSS；其余按前 16 字节可打印 ASCII 视为明文 CSS，否则视为图片。识别结果进 `UiState.theme`；字节本体走资产端点：图片 `theme.webp`、CSS `theme.css`；HTML 直接替换 `index.html` 条目。`InstallerConfig.embedded_image` 是槽位的原始字节，只交给 `apply_theme`，不进入任何命令返回值。空包不携带默认图片；各主题下图片区域显示什么见[前端重写为 Preact 渲染器](./2026-09-02-frontend-preact-renderer.md)的渲染规则。
+打包格式不变，`\0IMAGE` 槽位继续一槽多用，识别在 `session/commands.rs::apply_theme`：`RIFF….WEBP` 魔数为图片；`28 B5 2F FD` 先按 zstd 解包；对解包后或原始字节再判 `RIFF….WEBP` 为图片，合法 UTF-8 跳过可选 UTF-8 BOM 后首个非空白字节为 `<` 视为 HTML、否则视为 CSS，其余二进制视为图片。识别结果进 `UiState.theme`；字节本体走资产端点：图片 `theme.webp`、CSS `theme.css`；HTML 直接替换 `index.html` 条目。`InstallerConfig.embedded_image` 是槽位的原始字节，只交给 `apply_theme`，不进入任何命令返回值。空包不携带默认图片；各主题下图片区域显示什么见[前端重写为 Preact 渲染器](./2026-09-02-frontend-preact-renderer.md)的渲染规则。
 
 ### 插件宿主
 

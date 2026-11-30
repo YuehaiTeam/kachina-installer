@@ -2009,8 +2009,17 @@ mod tests {
             }),
             ..args_for(&target, &data)
         };
+        let snaps = Arc::new(std::sync::Mutex::new(Vec::<
+            crate::ipc::file_progress::Snapshot,
+        >::new()));
+        let snaps_cb = snaps.clone();
+        let notify = crate::ipc::progress_notify(move |p| {
+            if let crate::ipc::Progress::File(snap) = p {
+                snaps_cb.lock().unwrap().push(snap);
+            }
+        });
         let err = super::super::download::CURRENT
-            .scope(ctx.clone(), ipc_install_file(args, crate::ipc::progress_noop()))
+            .scope(ctx.clone(), ipc_install_file(args, notify))
             .await
             .unwrap_err();
         super::super::download::finish(&ctx);
@@ -2019,6 +2028,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         assert!(is_fatal_local_or_cancel(&err.error));
+        let snaps = snaps.lock().unwrap();
+        assert_eq!(
+            snaps.len(),
+            1,
+            "local staged I/O failure must emit exactly one attempt snapshot with no retry reset, snaps={snaps:?}"
+        );
+        assert!(!snaps[0].finished);
+        assert_eq!(snaps[0].completed, 0);
+        assert_eq!(snaps[0].processed, 0);
         assert!(
             hits.load(Ordering::SeqCst) <= 1,
             "local staged I/O failure must not trigger whole-file retries, hits={}",

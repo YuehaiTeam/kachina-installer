@@ -927,6 +927,9 @@ mod tests {
 
         let zstd_css = zstd::encode_all(b"body { color: #fff; }".as_slice(), 3).unwrap();
         assert_eq!(identify_and_install_theme(&zstd_css), Theme::Css);
+        let (bytes, mime) = crate::host::assets::lookup("theme.css").expect("css theme registered");
+        assert_eq!(bytes, b"body { color: #fff; }");
+        assert_eq!(mime, "text/css; charset=utf-8");
 
         let zstd_bom_css =
             zstd::encode_all(b"\xEF\xBB\xBFbody { color: #fff; }".as_slice(), 3).unwrap();
@@ -936,6 +939,10 @@ mod tests {
             zstd::encode_all(b"\xEF\xBB\xBF  <!doctype html><html></html>".as_slice(), 3)
                 .unwrap();
         assert_eq!(identify_and_install_theme(&zstd_bom_html), Theme::Html);
+        let (bytes, mime) =
+            crate::host::assets::lookup("index.html").expect("html theme registered");
+        assert_eq!(bytes, b"\xEF\xBB\xBF  <!doctype html><html></html>");
+        assert_eq!(mime, "text/html; charset=utf-8");
 
         assert_eq!(
             identify_and_install_theme(b"body { color: red; }"),
@@ -967,7 +974,7 @@ mod tests {
         let bom_zh_css = "\u{FEFF}/* 中文注释 */\nbody { color: red; }".as_bytes();
         assert_eq!(identify_and_install_theme(bom_zh_css), Theme::Css);
 
-        // Non-UTF-8 binary image payloads (e.g. PNG) still fall into the image slot.
+        // Non-UTF-8 binary image payloads (e.g. PNG) map to the image slot.
         let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff";
         assert_eq!(identify_and_install_theme(png), Theme::Image);
     }
