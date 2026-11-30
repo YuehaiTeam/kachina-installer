@@ -48,12 +48,6 @@ export function CdkPanel({
       title={<div class="title">{t('dialog.mirrorc_cdk_title')}</div>}
       desc={<div class="desc">{t('dialog.mirrorc_cdk_hint')}</div>}
       onClose={onCancel}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter') {
-          e.preventDefault();
-          submit();
-        }
-      }}
       footer={
         <>
           <button class="btn btn-install neutral" onClick={onCancel}>
@@ -71,6 +65,12 @@ export function CdkPanel({
         value={value}
         placeholder={t('dialog.mirrorc_cdk_placeholder')}
         onInput={setValue}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && !e.isComposing && !checking) {
+            e.preventDefault();
+            submit();
+          }
+        }}
       />
       <div class="cdk-link">
         <a

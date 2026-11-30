@@ -265,9 +265,7 @@ mod tests {
                 ));
             })
             .await;
-        super::super::download::finish(&context, false)
-            .await
-            .unwrap();
+        super::super::download::finish(&context);
         super::super::download::end(&id);
     }
 }

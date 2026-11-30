@@ -202,9 +202,7 @@ pub struct Context {
     pub session: Arc<Session>,
     pub large: bool,
     pub stop: CancellationToken,
-    workers: Arc<Mutex<Vec<tokio::task::JoinHandle<anyhow::Result<()>>>>>,
     first: Arc<AtomicBool>,
-    completed_in_job: Arc<AtomicUsize>,
     pub insights: Arc<Mutex<Vec<Arc<Mutex<crate::dfs::InsightItem>>>>>,
 }
 
@@ -260,6 +258,14 @@ pub fn cancel(id: &str) {
 pub fn end(id: &str) {
     SESSIONS.lock().unwrap().remove(id);
 }
+#[cfg(test)]
+pub(crate) fn session_unfinished_parts(id: &str) -> Option<usize> {
+    SESSIONS
+        .lock()
+        .unwrap()
+        .get(id)
+        .map(|s| s.unfinished_parts())
+}
 pub fn context(job: &Job, network: bool) -> anyhow::Result<Context> {
     let session = SESSIONS
         .lock()
@@ -277,9 +283,7 @@ pub fn context(job: &Job, network: bool) -> anyhow::Result<Context> {
         stop: session.cancel.child_token(),
         session,
         large: job.large,
-        workers: Default::default(),
         first: Arc::new(AtomicBool::new(network)),
-        completed_in_job: Arc::new(AtomicUsize::new(0)),
         insights: Default::default(),
     })
 }
@@ -388,38 +392,14 @@ where
 pub fn mark_job_part_completed() {
     let _ = CURRENT.try_with(|ctx| {
         ctx.session.mark_part_completed();
-        ctx.completed_in_job.fetch_add(1, Ordering::Relaxed);
     });
 }
 
-pub async fn finish(ctx: &Context, success: bool) -> anyhow::Result<()> {
-    if !success {
-        ctx.stop.cancel();
-        let completed = ctx.completed_in_job.swap(0, Ordering::Relaxed);
-        ctx.session.restore_unfinished_parts(completed);
-    }
+pub fn finish(ctx: &Context) {
+    ctx.stop.cancel();
     if ctx.first.swap(false, Ordering::Relaxed) {
         ctx.session.first[ctx.large as usize].fetch_sub(1, Ordering::Relaxed);
         ctx.session.ready.notify_waiters();
-    }
-    let workers = std::mem::take(&mut *ctx.workers.lock().unwrap());
-    let mut error = None;
-    for worker in workers {
-        if let Err(err) = worker
-            .await
-            .map_err(anyhow::Error::from)
-            .and_then(|result| result)
-        {
-            if error.is_none() {
-                error = Some(err);
-            }
-        }
-    }
-    ctx.stop.cancel();
-    if let Some(error) = error {
-        Err(error)
-    } else {
-        Ok(())
     }
 }
 
@@ -563,7 +543,7 @@ async fn open_part_spec(
     let opened = match spec {
         StreamSpec::Sliced(parts) => {
             let (offset, len) = parts[index];
-            crate::fs::create_resolved_stream_with_health(
+            crate::fs::create_resolved_stream(
                 usize::try_from(offset)?,
                 usize::try_from(len)?,
                 None,
@@ -631,10 +611,12 @@ async fn prefetch(
         let mut file = tokio::fs::File::create(temp.path())
             .await
             .map_err(local_error)?;
-        state.lock().unwrap().requested[index] = true;
         let allow_too_slow = used < max_retries;
         let (mut reader, _, insight) = match open_part_spec(&spec, index, allow_too_slow).await {
-            Ok(opened) => opened,
+            Ok(opened) => {
+                state.lock().unwrap().requested[index] = true;
+                opened
+            }
             Err(err)
                 if used < max_retries
                     && !is_cancelled_err(&err)
@@ -805,11 +787,13 @@ pub(super) fn stream_parts(
                 // 分配，接收方释放先前的块后 reserve 可以回收原分配。
                 let mut buffer = bytes::BytesMut::new();
                 'part: loop {
-                    state.lock().unwrap().requested[index] = true;
                     let allow_too_slow = used < max_retries;
                     let (mut reader, length, insight) =
                         match open_part_spec(&spec, index, allow_too_slow).await {
-                            Ok(opened) => opened,
+                            Ok(opened) => {
+                                state.lock().unwrap().requested[index] = true;
+                                opened
+                            }
                             Err(err)
                                 if used < max_retries
                                     && !is_cancelled_err(&err)
@@ -1028,7 +1012,6 @@ mod tests {
     struct JobRun {
         result: TAResult<InstallResult>,
         stats: super::super::network::Stats,
-        finished: anyhow::Result<()>,
         /// Every request the job made.
         insights: Vec<crate::dfs::InsightItem>,
     }
@@ -1080,7 +1063,7 @@ mod tests {
             ),
         )
         .await;
-        let finished = finish(&ctx, run.as_ref().is_ok_and(|r| r.0.is_ok())).await;
+        finish(&ctx);
         end(&id);
         resolver.abort();
         let (result, stats) = run.expect("job timed out");
@@ -1094,7 +1077,6 @@ mod tests {
         JobRun {
             result,
             stats,
-            finished,
             insights,
         }
     }
@@ -1134,7 +1116,7 @@ mod tests {
         let target = dir.join("output");
         let run = in_job(url, &dir, sliced_args(&parts, &target, data.len())).await;
         server.abort();
-        run.finished.unwrap();
+
         run.result.unwrap();
         assert_eq!(tokio::fs::read(&target).await.unwrap(), data);
         assert_eq!(
@@ -1266,7 +1248,7 @@ mod tests {
         };
         let run = in_job(url, &dir, args).await;
         server.abort();
-        run.finished.unwrap();
+
         run.result.unwrap();
         assert_eq!(tokio::fs::read(&target).await.unwrap(), &data[100..=199]);
         assert_eq!(requests.lock().unwrap().get(&100), Some(&1));
@@ -1300,7 +1282,7 @@ mod tests {
         let open = tokio::spawn(RESOLVER.scope(
             tx,
             CURRENT.scope(ctx.clone(), async {
-                crate::fs::create_resolved_stream(0, 16, None)
+                crate::fs::create_resolved_stream(0, 16, None, true)
                     .await
                     .map(|_| ())
                     .map_err(|err| err.error)
@@ -1365,7 +1347,7 @@ mod tests {
             ),
         )
         .await;
-        let finished = finish(&ctx, run.as_ref().is_ok_and(|r| r.0.is_ok())).await;
+        finish(&ctx);
         end(&id);
         resolver.abort();
         let (result, stats) = run.expect("job timed out");
@@ -1381,7 +1363,6 @@ mod tests {
             JobRun {
                 result,
                 stats,
-                finished,
                 insights,
             },
             snaps,
@@ -1545,7 +1526,7 @@ mod tests {
         )
         .await;
         server.abort();
-        run.finished.unwrap();
+
         run.result.unwrap();
         assert_eq!(tokio::fs::read(&target).await.unwrap(), data);
         assert_eq!(requests.lock().unwrap().get(&0), Some(&2));
@@ -1613,7 +1594,7 @@ mod tests {
         )
         .await;
         server.abort();
-        run.finished.unwrap();
+
         run.result.unwrap();
         assert_eq!(tokio::fs::read(&target).await.unwrap(), data);
         {
@@ -1735,5 +1716,86 @@ mod tests {
             );
             let _ = tokio::fs::remove_dir_all(dir).await;
         }
+    }
+
+    #[tokio::test]
+    async fn prefetch_cancelled_while_waiting_for_slot_keeps_requested_false() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/package", listener.local_addr().unwrap());
+        let (hold_tx, mut hold_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut header = Vec::new();
+            while !header.ends_with(b"\r\n\r\n") {
+                header.push(socket.read_u8().await.unwrap());
+            }
+            let resp = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1023/2048\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n";
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.write_all(&[0xABu8; 64]).await;
+            let _ = (&mut hold_rx).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("kachina-q102-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        begin(Config {
+            id: id.clone(),
+            concurrency: 1,
+            dl_dir: dir.to_string_lossy().into_owned(),
+            prefetch_bytes: 1024 * 1024,
+            slow_speed_bytes: crate::session::download_plan::DEFAULT_SLOW_SPEED_BYTES,
+            max_retries: 1,
+            total_parts: 2,
+        });
+        let ctx = context(
+            &Job {
+                session: id.clone(),
+                large: true,
+                part_delta: 0,
+            },
+            true,
+        )
+        .unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel::<(Resolve, bool)>();
+        let resolved = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let resolved_cb = resolved.clone();
+        let resolver = tokio::spawn(async move {
+            while let Some((query, _)) = rx.recv().await {
+                resolved_cb.lock().unwrap().push(query.offset);
+                reply(Reply {
+                    id: query.id,
+                    url: Ok(url.clone()),
+                });
+            }
+        });
+
+        let outcome = RESOLVER
+            .scope(
+                tx,
+                CURRENT.scope(ctx.clone(), async {
+                    let (mut reader, _insights, handle) = stream_parts(
+                        StreamSpec::Sliced(vec![(0, 1024), (1024, 1024)]),
+                        vec![0, 0],
+                    );
+                    let mut buf = [0u8; 64];
+                    reader.read_exact(&mut buf).await.unwrap();
+                    // Give the spawned prefetch task for part 1 time to block on the single request slot.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    drop(reader);
+                    handle.finish(false).await.unwrap()
+                }),
+            )
+            .await;
+
+        let _ = hold_tx.send(());
+        finish(&ctx);
+        end(&id);
+        resolver.abort();
+        server.abort();
+        let _ = tokio::fs::remove_dir_all(dir).await;
+
+        assert_eq!(outcome.requested, vec![true, false]);
+        assert_eq!(outcome.used, vec![0, 0]);
+        assert_eq!(*resolved.lock().unwrap(), vec![0]);
     }
 }

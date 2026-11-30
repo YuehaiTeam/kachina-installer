@@ -136,6 +136,7 @@ pub async fn run_opr(
         IpcOperation::Download(job, operation) => {
             let network = match &*operation {
                 IpcOperation::InstallFile(args) => args.mode.uses_network(),
+                IpcOperation::Ping => false,
                 _ => true,
             };
             let ctx = super::download::context(&job, network)?;
@@ -145,15 +146,12 @@ pub async fn run_opr(
                     Box::pin(run_opr(*operation, notify.clone(), stop)),
                 )
                 .await;
-            let finished = super::download::finish(&ctx, result.is_ok()).await;
+            super::download::finish(&ctx);
             for insight in ctx.insights.lock().unwrap().iter() {
                 notify(super::Progress::Insight(insight.lock().unwrap().clone()));
             }
             if ctx.session.cancel.is_cancelled() {
                 return Err(anyhow::Error::new(crate::utils::code::Cancelled).into());
-            }
-            if result.is_ok() {
-                finished?;
             }
             result
         }

@@ -352,7 +352,7 @@ impl<S> NetworkInsightStream<S> {
 
     fn next_health_check_wait(&self, current_wait: Duration) -> Duration {
         let stall_at = self.stall_window_start_wait + STALL_WINDOW;
-        if self.slow_speed_bytes > 0 && self.allow_too_slow {
+        if self.slow_speed_bytes > 0 && self.allow_too_slow && self.active_guard.is_some() {
             let slow_at = if current_wait < TAIL_WINDOW {
                 TAIL_WINDOW
             } else {
@@ -404,20 +404,11 @@ impl<S> NetworkInsightStream<S> {
         }
 
         // 2. DOWNLOAD_TOO_SLOW detection (regular, >10 MiB, tail mode)
-        let (ref_speed_bps, unfinished_parts) = match &self.active_guard {
-            Some(guard) => (
-                guard.session().reference_speed(),
-                guard.session().unfinished_parts(),
-            ),
-            None => {
-                let own = if net_wait.is_zero() {
-                    0.0
-                } else {
-                    current_bytes as f64 / net_wait.as_secs_f64()
-                };
-                (own, 0)
-            }
+        let Some(guard) = &self.active_guard else {
+            return None;
         };
+        let ref_speed_bps = guard.session().reference_speed();
+        let unfinished_parts = guard.session().unfinished_parts();
         if let Some(reason) = evaluate_slow_cutoff(SlowCheckInput {
             net_wait,
             received_bytes: current_bytes,
@@ -895,14 +886,6 @@ pub async fn create_resolved_stream(
     offset: usize,
     size: usize,
     request_range: Option<&str>,
-) -> TAResult<HttpStream> {
-    create_resolved_stream_with_health(offset, size, request_range, true).await
-}
-
-pub async fn create_resolved_stream_with_health(
-    offset: usize,
-    size: usize,
-    request_range: Option<&str>,
     allow_too_slow: bool,
 ) -> TAResult<HttpStream> {
     let reading = crate::ipc::network::Reading::begin();
@@ -1113,9 +1096,19 @@ pub async fn create_local_stream(
 /// also readable, for the read back after the write.
 pub fn create_staged_file_blocking(path: &Path) -> Result<std::fs::File, anyhow::Error> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).context("CREATE_PARENT_DIR_ERR")?;
+        std::fs::create_dir_all(parent).map_err(|e| {
+            let code = crate::utils::code::code_for_local_io(&e);
+            anyhow::Error::new(e)
+                .context("CREATE_PARENT_DIR_ERR")
+                .attach(code)
+        })?;
     }
-    create_file(path).context("CREATE_TARGET_FILE_ERR")
+    create_file(path).map_err(|e| {
+        let code = crate::utils::code::code_for_local_io(&e);
+        anyhow::Error::new(e)
+            .context("CREATE_TARGET_FILE_ERR")
+            .attach(code)
+    })
 }
 
 /// Write `input` to a new file at `path` through one handle: hash it while

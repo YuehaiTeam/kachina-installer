@@ -7,14 +7,14 @@ export function Dialog({
   children,
   footer,
   onClose,
-  onKeyDown,
+  class: className,
 }: {
   title: ComponentChildren;
   desc?: ComponentChildren;
   children?: ComponentChildren;
   footer?: ComponentChildren;
   onClose?: () => void;
-  onKeyDown?: (e: KeyboardEvent) => void;
+  class?: string;
 }) {
   useEffect(() => {
     if (!onClose) return;
@@ -29,7 +29,7 @@ export function Dialog({
   }, [onClose]);
 
   return (
-    <div class="dialog" onKeyDown={onKeyDown} tabIndex={0}>
+    <div class={className ? `dialog ${className}` : 'dialog'}>
       <div class="dialog-title">{title}</div>
       {desc ? <div class="dialog-desc">{desc}</div> : null}
       <div class="dialog-body">{children}</div>

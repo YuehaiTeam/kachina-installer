@@ -340,6 +340,15 @@
   flex-direction: column;
   justify-content: center;
 }
+.source-dialog .dialog-body {
+  justify-content: flex-start;
+  overflow-y: auto;
+  overflow-x: hidden;
+  app-region: no-drag;
+}
+.source-dialog .card-container {
+  margin: auto 0;
+}
 .dialog-footer {
   display: flex;
   justify-content: flex-end;
@@ -425,7 +434,7 @@
   height: 32px;
   flex-shrink: 0;
 }
-.source-icon svg {
+.source-icon {
   fill: currentColor;
 }
 

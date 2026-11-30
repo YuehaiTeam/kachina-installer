@@ -7,14 +7,16 @@
 //! that task on the one handle the file was created with, so a staged file is
 //! opened and closed exactly once.
 
-use crate::utils::code::{extract, Attach, Cancelled, Extracted, FILE_IO_FAILED, HASH_MISMATCH};
+use crate::utils::code::{
+    code_for_local_io, extract, Attach, Cancelled, Extracted, FILE_IO_FAILED, HASH_MISMATCH,
+};
 use crate::verified_write::{
     copy_into, is_cancel, Expected, Failure, HashingWriter, ProgressReader,
 };
 use crate::{
     dfs::{apply_insight_error, InsightItem},
     fs::{
-        create_http_stream, create_resolved_stream_with_health, create_staged_file_blocking,
+        create_http_stream, create_resolved_stream, create_staged_file_blocking,
         ClassifiedNetworkError,
     },
     ipc::{progress_notify, IpcError, Progress, ProgressNotify},
@@ -76,6 +78,14 @@ pub enum InstallFileSource {
 impl InstallFileSource {
     pub(crate) fn is_local(&self) -> bool {
         matches!(self, Self::Local { .. })
+    }
+
+    pub(crate) fn part_count(&self) -> usize {
+        match self {
+            Self::Sliced { parts, .. } => parts.len(),
+            Self::Url { .. } => 1,
+            Self::Local { .. } => 0,
+        }
     }
 
     fn skips_decompress(&self) -> bool {
@@ -225,7 +235,10 @@ fn write_failure(failure: Failure, target: &Path) -> anyhow::Error {
     match failure {
         Failure::Cancelled => Cancelled.into(),
         Failure::Read(e) => source_failure(e),
-        Failure::Write(e) => anyhow::Error::new(e).context("WRITE_TARGET_ERR"),
+        Failure::Write(e) => {
+            let code = code_for_local_io(&e);
+            anyhow::Error::new(e).context("WRITE_TARGET_ERR").attach(code)
+        }
         Failure::Size { expected, actual } => anyhow::anyhow!(
             "File {} size mismatch: expected {expected} bytes, got {actual}",
             target.display()
@@ -236,7 +249,10 @@ fn write_failure(failure: Failure, target: &Path) -> anyhow::Error {
             target.display()
         )
         .attach(HASH_MISMATCH),
-        Failure::ReadBack(e) => anyhow::Error::new(e).context("VERIFY_TARGET_ERR"),
+        Failure::ReadBack(e) => {
+            let code = code_for_local_io(&e);
+            anyhow::Error::new(e).context("VERIFY_TARGET_ERR").attach(code)
+        }
         Failure::Altered { written, read } => anyhow::Error::new(AlteredAfterWrite {
             target: target.display().to_string(),
             written,
@@ -720,8 +736,17 @@ fn write_patched(
             } else {
                 // the readers' own errors come back as they were raised, so a
                 // network cancel or reset, or an undecodable diff, is still
-                // recognised
-                source_failure(e).context("PATCH_FAILED_ERR")
+                // recognised; only plain local I/O errors get a local error code
+                let is_carrier = e.kind() == std::io::ErrorKind::Other
+                    && e.raw_os_error().is_none()
+                    && e.get_ref().is_some();
+                let local_code = (!is_carrier && crate::utils::net_failure::find(&e).is_none())
+                    .then(|| code_for_local_io(&e));
+                let err = source_failure(e).context("PATCH_FAILED_ERR");
+                match local_code {
+                    Some(code) => err.attach(code),
+                    None => err,
+                }
             }
         })?;
     commit_output(writer, target)?;
@@ -733,8 +758,19 @@ fn open_old(args: &InstallFileArgs) -> Result<(std::fs::File, u64)> {
         .old
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("patch without an old file"))?;
-    let file = std::fs::File::open(path).context("OPEN_TARGET_ERR")?;
-    let size = file.metadata().context("GET_TARGET_SIZE_ERR")?.len();
+    let file = std::fs::File::open(path).map_err(|e| {
+        let code = code_for_local_io(&e);
+        anyhow::Error::new(e).context("OPEN_TARGET_ERR").attach(code)
+    })?;
+    let size = file
+        .metadata()
+        .map_err(|e| {
+            let code = code_for_local_io(&e);
+            anyhow::Error::new(e)
+                .context("GET_TARGET_SIZE_ERR")
+                .attach(code)
+        })?
+        .len();
     Ok((file, size))
 }
 
@@ -748,18 +784,11 @@ fn is_fatal_local_or_cancel(err: &anyhow::Error) -> bool {
         Extracted::Coded(c) => matches!(
             c.code,
             crate::utils::code::DISK_FULL
+                | crate::utils::code::FILE_IN_USE
                 | crate::utils::code::FILE_IO_FAILED
                 | crate::utils::code::PERMISSION_DENIED
         ),
         Extracted::Uncoded { .. } => false,
-    }
-}
-
-fn source_part_count(source: &InstallFileSource) -> usize {
-    match source {
-        InstallFileSource::Sliced { parts, .. } => parts.len(),
-        InstallFileSource::Url { .. } => 1,
-        InstallFileSource::Local { .. } => 0,
     }
 }
 
@@ -774,7 +803,7 @@ pub async fn ipc_install_file(
             let max_retries = super::download::CURRENT
                 .try_with(|c| c.session.max_retries)
                 .ok();
-            let part_count = source_part_count(&source);
+            let part_count = source.part_count();
             if part_count > 0 && max_retries.is_some_and(|n| args.initial_used > n) {
                 return Err(anyhow::anyhow!("part retry budget exhausted").into());
             }
@@ -852,7 +881,7 @@ pub async fn ipc_install_file(
         }
         InstallFileMode::Patch { source, diff_size } => {
             reporter.segment();
-            let part_count = source_part_count(&source);
+            let part_count = source.part_count();
             let (diff, insight, attempt) =
                 open_input_with_budget(&source, vec![args.initial_used; part_count]).await?;
             let (job_args, job_target, job_reporter) =
@@ -902,7 +931,7 @@ pub async fn ipc_install_file(
             let mut base = target.as_os_str().to_owned();
             base.push(".hybrid-base");
             let base = TemporaryFile(PathBuf::from(base));
-            let base_parts = source_part_count(&source);
+            let base_parts = source.part_count();
             let (mut base_input, base_insight, base_attempt) =
                 open_input_with_budget(&source, vec![0; base_parts]).await?;
             let (base_path, job_reporter) = (base.path().to_path_buf(), reporter.clone());
@@ -913,7 +942,12 @@ pub async fn ipc_install_file(
                     .create(true)
                     .truncate(true)
                     .open(&base_path)
-                    .context("CREATE_TARGET_FILE_ERR")?;
+                    .map_err(|e| {
+                        let code = code_for_local_io(&e);
+                        anyhow::Error::new(e)
+                            .context("CREATE_TARGET_FILE_ERR")
+                            .attach(code)
+                    })?;
                 let mut writer = HashingWriter::new(
                     BufWriter::with_capacity(256 * 1024, &mut base_file),
                     Expected::default(),
@@ -954,7 +988,7 @@ pub async fn ipc_install_file(
 
             // the diff request starts only once the base is ready
             reporter.segment();
-            let diff_parts = source_part_count(&diff);
+            let diff_parts = diff.part_count();
             let (diff, insight, diff_attempt) =
                 open_input_with_budget(&diff, vec![args.initial_used; diff_parts]).await?;
             let (job_args, job_target, job_reporter) =
@@ -1238,7 +1272,7 @@ pub async fn ipc_install_multichunk_stream(
     let allow_too_slow = super::download::CURRENT
         .try_with(|c| args.used_retries < c.session.max_retries)
         .unwrap_or(true);
-    let (reader, _, insight_handle) = create_resolved_stream_with_health(
+    let (reader, _, insight_handle) = create_resolved_stream(
         start,
         end - start + 1,
         Some(&args.range),
@@ -1821,5 +1855,174 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_failure_attaches_local_code_and_patch_preserves_network_error() {
+        use crate::utils::code::{DISK_FULL, FILE_IO_FAILED};
+        use crate::utils::net_failure::find;
+
+        let full = write_failure(
+            Failure::Write(std::io::Error::from(std::io::ErrorKind::StorageFull)),
+            Path::new("staged.bin"),
+        );
+        assert!(matches!(extract(&full), Extracted::Coded(c) if c.code == DISK_FULL));
+        assert!(is_fatal_local_or_cancel(&full));
+
+        let read_back = write_failure(
+            Failure::ReadBack(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "denied",
+            )),
+            Path::new("staged.bin"),
+        );
+        assert!(is_fatal_local_or_cancel(&read_back));
+
+        // Network failure in write_patched must NOT be misclassified as FILE_IO_FAILED.
+        struct NetFail;
+        impl Read for NetFail {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other(ClassifiedNetworkError {
+                    failure: NetFailure::stalled(),
+                    original_error: "stalled".into(),
+                    url: "http://x/p".into(),
+                }))
+            }
+        }
+        let (old, new, diff) = patch_fixture();
+        let dir = temp_dir();
+        let target = dir.join("patched.bin");
+        let never = || false;
+        let reader = Read::chain(std::io::Cursor::new(&diff[..diff.len() / 2]), NetFail);
+        let net_err = write_patched(
+            &mut std::io::Cursor::new(&old),
+            old.len() as u64,
+            reader,
+            diff.len(),
+            &args_for(&target, &new),
+            &target,
+            &reporter(Arc::new(Mutex::new(Vec::new()))),
+            &never,
+        )
+        .unwrap_err();
+        assert_eq!(find(net_err.as_ref()).map(|f| f.tag), Some("NET_STALLED".into()));
+        assert!(!matches!(extract(&net_err), Extracted::Coded(c) if c.code == FILE_IO_FAILED));
+        assert!(!is_fatal_local_or_cancel(&net_err));
+
+        // Local I/O failure inside write_patched (e.g. old reader returning StorageFull) gets DISK_FULL.
+        struct FullOld;
+        impl Read for FullOld {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+            }
+        }
+        impl Seek for FullOld {
+            fn seek(&mut self, _: std::io::SeekFrom) -> std::io::Result<u64> {
+                Ok(0)
+            }
+        }
+        let local_err = write_patched(
+            &mut FullOld,
+            old.len() as u64,
+            std::io::Cursor::new(&diff),
+            diff.len(),
+            &args_for(&target, &new),
+            &target,
+            &reporter(Arc::new(Mutex::new(Vec::new()))),
+            &never,
+        )
+        .unwrap_err();
+        assert!(matches!(extract(&local_err), Extracted::Coded(c) if c.code == DISK_FULL));
+        assert!(is_fatal_local_or_cancel(&local_err));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn local_staged_create_failure_fails_immediately_without_redownloading() {
+        use tokio::io::AsyncWriteExt;
+
+        let data = b"hello local io failure".to_vec();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/f", listener.local_addr().unwrap());
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let body_srv = data.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let body = body_srv.clone();
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if let Ok(b) = socket.read_u8().await {
+                            head.push(b);
+                        } else {
+                            return;
+                        }
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+
+        let dir = temp_dir();
+        // Make parent a regular file so create_staged_file_blocking fails with a local I/O error.
+        let blocker = dir.join("not-a-dir");
+        std::fs::write(&blocker, b"x").unwrap();
+        let target = blocker.join("out.bin");
+
+        let id = uuid::Uuid::new_v4().to_string();
+        super::super::download::begin(super::super::download::Config {
+            id: id.clone(),
+            concurrency: 2,
+            dl_dir: dir.to_string_lossy().into_owned(),
+            prefetch_bytes: 0,
+            slow_speed_bytes: crate::session::download_plan::DEFAULT_SLOW_SPEED_BYTES,
+            max_retries: 2,
+            total_parts: 1,
+        });
+        let ctx = super::super::download::context(
+            &super::super::download::Job {
+                session: id.clone(),
+                large: false,
+                part_delta: 0,
+            },
+            true,
+        )
+        .unwrap();
+        let args = InstallFileArgs {
+            mode: InstallFileMode::Direct(InstallFileSource::Url {
+                url,
+                offset: 0,
+                size: 0,
+                skip_decompress: true,
+                request_range: None,
+            }),
+            ..args_for(&target, &data)
+        };
+        let err = super::super::download::CURRENT
+            .scope(ctx.clone(), ipc_install_file(args, crate::ipc::progress_noop()))
+            .await
+            .unwrap_err();
+        super::super::download::finish(&ctx);
+        super::super::download::end(&id);
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(is_fatal_local_or_cancel(&err.error));
+        assert!(
+            hits.load(Ordering::SeqCst) <= 1,
+            "local staged I/O failure must not trigger whole-file retries, hits={}",
+            hits.load(Ordering::SeqCst)
+        );
     }
 }

@@ -1,6 +1,6 @@
 //! UI session machine. Rust holds the only copy of `UiState`; renderers apply
 //! it wholesale. Named `UiSession` because `session::commands::SessionState`
-//! already exists (PromptHub + PluginHub).
+//! already exists (PluginHub).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -91,7 +91,6 @@ pub struct UiState {
     pub needs_elevate: bool,
     pub cdk: CdkStatus,
     pub theme: Theme,
-    pub pending: Option<Prompt>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -274,9 +273,8 @@ impl Progress {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct Prompt {
-    pub id: String,
     pub kind: &'static str,
     pub items: Vec<String>,
     pub params: BTreeMap<&'static str, String>,
@@ -293,7 +291,6 @@ pub enum Intent {
     CancelCdk,
     Start,
     Cancel,
-    Answer { id: String, ok: bool },
     Dismiss,
     Launch,
     Advanced,
@@ -343,10 +340,6 @@ impl Intent {
             "cancel_cdk" => Intent::CancelCdk,
             "start" => Intent::Start,
             "cancel" => Intent::Cancel,
-            "answer" => Intent::Answer {
-                id: text("id")?,
-                ok: flag("ok")?,
-            },
             "dismiss" => Intent::Dismiss,
             "launch" => Intent::Launch,
             "advanced" => Intent::Advanced,
@@ -357,8 +350,8 @@ impl Intent {
 }
 
 /// Holds `UiState` and applies user intents synchronously: options, path,
-/// source, the Mirror酱 CDK gate, prompt answers and dismissal. `Start` only
-/// applies the CDK gate; the host runs the session.
+/// source, the Mirror酱 CDK gate, and dismissal. `Start` only applies the CDK
+/// gate; the host runs the session.
 pub struct UiSession {
     pub state: UiState,
     all_sources: Vec<SourceItem>,
@@ -400,7 +393,6 @@ impl Default for UiState {
             needs_elevate: false,
             cdk: CdkStatus::Idle,
             theme: Theme::None,
-            pending: None,
         }
     }
 }
@@ -478,13 +470,6 @@ impl UiSession {
                     && !matches!(self.state.cdk, CdkStatus::Ok)
                 {
                     self.state.phase = Phase::Failed(Coded::bare(MIRRORC_CDK_MISSING));
-                }
-            }
-            // The answer itself goes to `PromptHub`; the running session decides what
-            // follows (cancelled → `Ready`), so only the modal is cleared here.
-            Intent::Answer { id, .. } => {
-                if self.state.pending.as_ref().is_some_and(|p| p.id == id) {
-                    self.state.pending = None;
                 }
             }
             Intent::Dismiss => {
@@ -815,37 +800,6 @@ mod tests {
     }
 
     #[test]
-    fn answer_clears_matching_prompt_and_leaves_phase_to_the_session() {
-        let mut sess = UiSession::new(UiState::default());
-        let running = Phase::Running(Progress::new(ProgressStage::ScanFiles, Some(1), Some(10.0)));
-        sess.state.phase = running.clone();
-        sess.state.pending = Some(Prompt {
-            id: "p1".into(),
-            kind: "occupied_files",
-            items: vec!["a.dll".into()],
-            params: BTreeMap::new(),
-        });
-        sess.apply(Intent::Answer {
-            id: "other".into(),
-            ok: false,
-        });
-        assert!(
-            sess.state.pending.is_some(),
-            "answer for another prompt is ignored"
-        );
-        sess.apply(Intent::Answer {
-            id: "p1".into(),
-            ok: false,
-        });
-        assert!(sess.state.pending.is_none());
-        assert!(
-            matches!(sess.state.phase, Phase::Running(_)),
-            "phase is owned by run_install; got {:?}",
-            sess.state.phase
-        );
-    }
-
-    #[test]
     fn dismiss_failed_preserves_options() {
         let mut sess = UiSession::new(UiState::default());
         sess.apply(Intent::SetCreateLnk { value: false });
@@ -894,10 +848,6 @@ mod tests {
         ));
         assert!(matches!(parse(json!({"kind": "start"})), Intent::Start));
         assert!(matches!(parse(json!({"kind": "cancel"})), Intent::Cancel));
-        assert!(matches!(
-            parse(json!({"kind": "answer", "id": "p1", "ok": true})),
-            Intent::Answer { id, ok: true } if id == "p1"
-        ));
         assert!(matches!(parse(json!({"kind": "dismiss"})), Intent::Dismiss));
         assert!(matches!(parse(json!({"kind": "launch"})), Intent::Launch));
         assert!(matches!(
@@ -908,7 +858,6 @@ mod tests {
 
         assert!(Intent::from_value(&json!({"kind": "nope"})).is_err());
         assert!(Intent::from_value(&json!({"kind": "set_path"})).is_err());
-        assert!(Intent::from_value(&json!({"kind": "answer", "id": "p1", "ok": "yes"})).is_err());
         assert!(Intent::from_value(&json!({"path": "C:\\App"})).is_err());
     }
 }

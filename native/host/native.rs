@@ -176,7 +176,6 @@ async fn ui_session_from(
         needs_elevate: settings.elevate,
         cdk: cdk_status,
         theme: crate::session::state::Theme::None,
-        pending: None,
     };
     let mut sess = UiSession::with_project(
         state,
