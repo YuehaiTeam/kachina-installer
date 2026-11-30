@@ -4,12 +4,14 @@ export function Input({
   value,
   onInput,
   onBlur,
+  onKeyDown,
   placeholder,
   class: className,
 }: {
   value: string;
   onInput: (value: string) => void;
   onBlur?: () => void;
+  onKeyDown?: (e: KeyboardEvent) => void;
   placeholder?: string;
   class?: string;
 }) {
@@ -26,6 +28,7 @@ export function Input({
           setFocus(false);
           onBlur?.();
         }}
+        onKeyDown={onKeyDown}
         onInput={(e) => onInput((e.target as HTMLInputElement).value)}
       />
     </div>

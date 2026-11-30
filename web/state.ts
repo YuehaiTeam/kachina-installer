@@ -113,13 +113,6 @@ export type CdkStatus =
   | { kind: 'ok' }
   | ({ kind: 'invalid' } & Coded);
 
-export type Prompt = {
-  id: string;
-  kind: string;
-  items: string[];
-  params: Record<string, string>;
-};
-
 export type UiState = {
   phase: Phase;
   mode: Mode;
@@ -132,7 +125,6 @@ export type UiState = {
   needs_elevate: boolean;
   cdk: CdkStatus;
   theme: Theme;
-  pending: Prompt | null;
 };
 
 export type Intent =
@@ -144,7 +136,6 @@ export type Intent =
   | { kind: 'cancel_cdk' }
   | { kind: 'start' }
   | { kind: 'cancel' }
-  | { kind: 'answer'; id: string; ok: boolean }
   | { kind: 'dismiss' }
   | { kind: 'launch' }
   | { kind: 'advanced' }

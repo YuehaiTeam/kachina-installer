@@ -229,7 +229,6 @@ async fn ready_runtime(
         needs_elevate: false,
         cdk: cdk_status,
         theme,
-        pending: None,
     };
 
     let mut sess = UiSession::with_project(
@@ -367,18 +366,7 @@ fn identify_and_install_theme(bytes: &[u8]) -> Theme {
             return install_decoded_theme(decoded);
         }
     }
-    let body = strip_utf8_bom(bytes);
-    let n = body.len().min(16);
-    if n > 0
-        && body[..n]
-            .iter()
-            .all(|b| (0x20..=0x7e).contains(b) || matches!(b, b'\n' | b'\r' | b'\t'))
-    {
-        crate::host::assets::set_theme_css(bytes.to_vec());
-        return Theme::Css;
-    }
-    crate::host::assets::set_theme_webp(bytes.to_vec());
-    Theme::Image
+    install_decoded_theme(bytes.to_vec())
 }
 
 fn install_decoded_theme(decoded: Vec<u8>) -> Theme {
@@ -386,19 +374,22 @@ fn install_decoded_theme(decoded: Vec<u8>) -> Theme {
         crate::host::assets::set_theme_webp(decoded);
         return Theme::Image;
     }
-    let body = strip_utf8_bom(&decoded);
-    let trimmed = body
-        .iter()
-        .position(|b| !b.is_ascii_whitespace())
-        .map(|i| body[i])
-        .unwrap_or(0);
-    if trimmed == b'<' {
-        crate::host::assets::set_html_override(decoded);
-        Theme::Html
-    } else {
+    if std::str::from_utf8(&decoded).is_ok() {
+        let body = strip_utf8_bom(&decoded);
+        let first = body
+            .iter()
+            .copied()
+            .find(|b| !b.is_ascii_whitespace())
+            .unwrap_or(0);
+        if first == b'<' {
+            crate::host::assets::set_html_override(decoded);
+            return Theme::Html;
+        }
         crate::host::assets::set_theme_css(decoded);
-        Theme::Css
+        return Theme::Css;
     }
+    crate::host::assets::set_theme_webp(decoded);
+    Theme::Image
 }
 
 pub fn mirrorc_target(app_name: &str) -> String {
@@ -467,11 +458,6 @@ pub async fn handle_intent(
         Intent::SetSource { uri } => {
             restore_abandoned_cdk(&gui);
             apply_locked(&gui, Intent::SetSource { uri });
-            gui.emit(handle);
-            ok(())
-        }
-        Intent::Answer { id, ok: accepted } => {
-            apply_locked(&gui, Intent::Answer { id, ok: accepted });
             gui.emit(handle);
             ok(())
         }
@@ -573,7 +559,6 @@ async fn handle_start(
     mgr.close().await;
     {
         let mut sess = gui.session.lock().unwrap_or_else(|e| e.into_inner());
-        sess.state.pending = None;
         match result {
             Ok(r) if r.cancelled => sess.state.phase = Phase::Ready,
             Ok(r) => sess.state.phase = Phase::Done(r),
@@ -960,5 +945,30 @@ mod tests {
             identify_and_install_theme(b"\xEF\xBB\xBFbody { color: red; }"),
             Theme::Css
         );
+
+        // Plaintext short HTML and Chinese-commented short CSS must match their zstd-compressed forms.
+        let short_html = b"<!doctype html><html></html>";
+        assert_eq!(identify_and_install_theme(short_html), Theme::Html);
+        assert_eq!(
+            identify_and_install_theme(&zstd::encode_all(short_html.as_slice(), 3).unwrap()),
+            Theme::Html
+        );
+        assert_eq!(
+            identify_and_install_theme(b"\xEF\xBB\xBF  <div>hi</div>"),
+            Theme::Html
+        );
+
+        let zh_css = "/* 中文注释 */\nbody { color: red; }".as_bytes();
+        assert_eq!(identify_and_install_theme(zh_css), Theme::Css);
+        assert_eq!(
+            identify_and_install_theme(&zstd::encode_all(zh_css, 3).unwrap()),
+            Theme::Css
+        );
+        let bom_zh_css = "\u{FEFF}/* 中文注释 */\nbody { color: red; }".as_bytes();
+        assert_eq!(identify_and_install_theme(bom_zh_css), Theme::Css);
+
+        // Non-UTF-8 binary image payloads (e.g. PNG) still fall into the image slot.
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff";
+        assert_eq!(identify_and_install_theme(png), Theme::Image);
     }
 }

@@ -372,69 +372,43 @@ pub fn set_decorations(hwnd: HWND, decorated: bool) {
 
     set_user_data(hwnd, borderless as isize);
 
-    if is_win11() {
-        // Win11 borderless uses WS_POPUP | WS_THICKFRAME (without WS_CAPTION) so
-        // DWM draws native rounded corners, window shadow, and Mica without
-        // painting native caption buttons behind the transparent WebView.
-        // WM_NCCALCSIZE removes the frame, and WM_NCHITTEST / WM_SYSCOMMAND
-        // keep the window fixed-size.
-        let style = if decorated {
-            (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX).0
-        } else {
-            (WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX).0
-        } | keep;
-        let win_style = windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(style);
-        let (outer_w, outer_h) = if decorated {
-            let mut outer = RECT {
-                left: 0,
-                top: 0,
-                right: client_w,
-                bottom: client_h,
-            };
-            unsafe {
-                let _ = AdjustWindowRectEx(&mut outer, win_style, false, no_redirection_bitmap());
-            }
-            (outer.right - outer.left, outer.bottom - outer.top)
-        } else {
-            (client_w, client_h)
-        };
-        unsafe {
-            SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize);
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                0,
-                0,
-                outer_w,
-                outer_h,
-                SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED,
-            );
-        }
-        return;
-    }
-
-    let new_style = if decorated {
+    let win11 = is_win11();
+    // Win11 borderless uses WS_POPUP | WS_THICKFRAME (without WS_CAPTION) so
+    // DWM draws native rounded corners, window shadow, and Mica without
+    // painting native caption buttons behind the transparent WebView.
+    // WM_NCCALCSIZE removes the frame, and WM_NCHITTEST / WM_SYSCOMMAND
+    // keep the window fixed-size.
+    let style = if decorated {
         (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX).0
+    } else if win11 {
+        (WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX).0
     } else {
         (WS_POPUP | WS_SYSMENU).0
     } | keep;
-    let win_style = windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(new_style);
-    unsafe {
-        SetWindowLongPtrW(hwnd, GWL_STYLE, new_style as isize);
+    let win_style = windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(style);
+    let (outer_w, outer_h) = if decorated || !win11 {
         let mut outer = RECT {
             left: 0,
             top: 0,
             right: client_w,
             bottom: client_h,
         };
-        let _ = AdjustWindowRectEx(&mut outer, win_style, false, no_redirection_bitmap());
+        unsafe {
+            let _ = AdjustWindowRectEx(&mut outer, win_style, false, no_redirection_bitmap());
+        }
+        (outer.right - outer.left, outer.bottom - outer.top)
+    } else {
+        (client_w, client_h)
+    };
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize);
         let _ = SetWindowPos(
             hwnd,
             None,
             0,
             0,
-            outer.right - outer.left,
-            outer.bottom - outer.top,
+            outer_w,
+            outer_h,
             SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED,
         );
     }
@@ -563,14 +537,12 @@ extern "system" fn plugin_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
 }
 
-#[allow(dead_code)]
 pub fn set_user_data(hwnd: HWND, ptr: isize) {
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr);
     }
 }
 
-#[allow(dead_code)]
 pub fn user_data(hwnd: HWND) -> isize {
     unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }
 }
