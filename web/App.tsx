@@ -54,6 +54,40 @@ export function App() {
   // 点 Mirror 卡片时记下候选 URI；确定成功才提交，取消只关面板。
   const [cdkUri, setCdkUri] = useState<string | null>(null);
   const [copyReady, setCopyReady] = useState(false);
+  const needsThemeCss = ui?.theme === 'css';
+  const [themeCssReady, setThemeCssReady] = useState(false);
+
+  useEffect(() => {
+    if (!needsThemeCss) {
+      setThemeCssReady(false);
+      return;
+    }
+    let active = true;
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      window.clearTimeout(fallback);
+      if (active) {
+        setThemeCssReady(true);
+      }
+    };
+    const fallback = window.setTimeout(finish, 3000);
+    const link = document.createElement('link');
+    link.rel = 'stylesheet';
+    link.href = '/theme.css';
+    link.addEventListener('load', finish, { once: true });
+    link.addEventListener('error', finish, { once: true });
+    document.head.appendChild(link);
+    if (link.sheet) {
+      finish();
+    }
+    return () => {
+      active = false;
+      window.clearTimeout(fallback);
+      link.remove();
+    };
+  }, [needsThemeCss]);
 
   useEffect(() => {
     void i18nReady().then(() => setCopyReady(true));
@@ -77,7 +111,7 @@ export function App() {
     };
   }, []);
 
-  if (!ui || !copyReady) {
+  if (!ui || !copyReady || (needsThemeCss && !themeCssReady)) {
     return (
       <div class="main">
         <div class="init-loading">
@@ -89,7 +123,6 @@ export function App() {
 
   return (
     <div class={`main ${ui.project.borderless ? 'borderless' : ''}`}>
-      {ui.theme === 'css' ? <link rel="stylesheet" href="/theme.css" /> : null}
       {ui.project.borderless ? (
         <div class="controls">
           <button class="cont-minimize" onClick={() => void invoke('window_minimize')}>
