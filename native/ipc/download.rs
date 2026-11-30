@@ -1491,7 +1491,6 @@ mod tests {
             .collect();
         let packed = Arc::new(zstd::encode_all(data.as_slice(), 1).unwrap());
         let len = packed.len() as u64;
-        // single-part Sliced goes through unified stream_parts
         let parts = [(0u64, len)];
         // First request hands out half the compressed bytes then drops; second sends full part
         let cut = packed.len() / 2;
@@ -1779,8 +1778,29 @@ mod tests {
                     );
                     let mut buf = [0u8; 64];
                     reader.read_exact(&mut buf).await.unwrap();
-                    // Give the spawned prefetch task for part 1 time to block on the single request slot.
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    // Wait until prefetch has acquired its disk permit and created its .part file before open_part_spec.
+                    let has_part_file = || {
+                        std::fs::read_dir(&dir)
+                            .ok()
+                            .into_iter()
+                            .flatten()
+                            .flatten()
+                            .any(|entry| {
+                                entry.path().extension().and_then(|s| s.to_str()) == Some("part")
+                            })
+                    };
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                    while ctx.session.disk.available_permits() == 1024 * 1024 || !has_part_file() {
+                        assert!(
+                            tokio::time::Instant::now() < deadline,
+                            "prefetch task never reached .part creation while waiting for slot"
+                        );
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                    assert_eq!(ctx.session.disk.available_permits(), 1024 * 1024 - 1024);
+                    for _ in 0..4 {
+                        tokio::task::yield_now().await;
+                    }
                     drop(reader);
                     handle.finish(false).await.unwrap()
                 }),

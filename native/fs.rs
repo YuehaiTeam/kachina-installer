@@ -167,7 +167,6 @@ pub struct NetworkInsightStream<S> {
     stall_window_start_wait: Duration,
     stall_window_start_bytes: u64,
 
-    // Health check policy and session reference speed linkage
     slow_speed_bytes: u64,
     allow_too_slow: bool,
     active_guard: Option<crate::ipc::download::ActiveStreamGuard>,
@@ -178,7 +177,6 @@ pub struct NetworkInsightStream<S> {
     timer_deadline: Option<tokio::time::Instant>,
 }
 
-// 为AsyncRead实现
 impl<S: AsyncRead + Unpin> AsyncRead for NetworkInsightStream<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -199,13 +197,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for NetworkInsightStream<S> {
                     self.timer_deadline = None;
                     let bytes_read = buf.filled().len() - before_len;
                     if bytes_read > 0 {
-                        // 原子更新网络字节数（高频操作，避免锁）
                         let total_bytes = self
                             .network_bytes
                             .fetch_add(bytes_read as u64, Ordering::Relaxed)
                             + bytes_read as u64;
 
-                        // 更新insight（使用try_lock避免阻塞）
                         if let Ok(mut insight) = self.insight.try_lock() {
                             insight.size = total_bytes as u32;
                             insight.time = self.response_received_time.elapsed().as_millis() as u32;
@@ -1617,16 +1613,13 @@ mod tests {
             unfinished_parts: 5,
         };
 
-        // Regular rule triggers at 20s when speed < slow_speed_bytes, < ref/4, remaining > 15s
         assert!(evaluate_slow_cutoff(base).is_some());
-        // Before 20s (and not in tail mode), regular rule does not trigger
         assert!(evaluate_slow_cutoff(SlowCheckInput {
             net_wait: Duration::from_secs(19),
             ..base
         })
         .is_none());
 
-        // slow_speed_bytes == 0 disables ALL three rules (regular, >10 MiB, tail)
         assert!(evaluate_slow_cutoff(SlowCheckInput {
             slow_speed_bytes: 0,
             expected_bytes: Some(20 * 1024 * 1024),
@@ -1635,7 +1628,6 @@ mod tests {
         })
         .is_none());
 
-        // Exhausted budget (allow_too_slow == false) disables ALL three rules
         assert!(evaluate_slow_cutoff(SlowCheckInput {
             allow_too_slow: false,
             expected_bytes: Some(20 * 1024 * 1024),
@@ -1644,28 +1636,24 @@ mod tests {
         })
         .is_none());
 
-        // ref/4 guardrail blocks cutoff when speed >= ref/4 (20 KiB/s vs ref=80 KiB/s -> ref/4=20 KiB/s)
         assert!(evaluate_slow_cutoff(SlowCheckInput {
             ref_speed_bps: (80 * 1024) as f64,
             ..base
         })
         .is_none());
 
-        // Remaining time <= 15s exempts cutoff (remaining = 300 KiB at 20 KiB/s = 15s)
         assert!(evaluate_slow_cutoff(SlowCheckInput {
             expected_bytes: Some(base.received_bytes + 15 * 20 * 1024),
             ..base
         })
         .is_none());
-        // Remaining time > 15s triggers cutoff
         assert!(evaluate_slow_cutoff(SlowCheckInput {
             expected_bytes: Some(base.received_bytes + 15 * 20 * 1024 + 1),
             ..base
         })
         .is_some());
 
-        // Large-part rule (>10 MiB, < 100 KiB/s at 20s) works even past 50% progress
-        // when remaining time > 15s and speed < ref/4
+        // Large-part rule (>10 MiB, < 100 KiB/s at 20s) cuts whenever remaining time > 15s and speed < ref/4.
         let large = SlowCheckInput {
             net_wait: Duration::from_secs(20),
             received_bytes: 20 * 60 * 1024, // 60 KiB/s (>= 30 KiB/s regular, < 100 KiB/s large)
@@ -1673,7 +1661,7 @@ mod tests {
             ..base
         };
         assert!(evaluate_slow_cutoff(large).is_some());
-        // Past 50% (9 MiB received out of 12 MiB, 3 MiB left -> 51s remaining at 60 KiB/s) still cuts
+        // 9 MiB of 12 MiB received (~51s remaining at 60 KiB/s) exceeds the 15s exemption.
         assert!(evaluate_slow_cutoff(SlowCheckInput {
             net_wait: Duration::from_secs(150),
             received_bytes: 9 * 1024 * 1024,
@@ -1688,7 +1676,6 @@ mod tests {
         })
         .is_none());
 
-        // Tail mode: unfinished_parts <= 2, 10s window, < 100 KiB/s
         let tail = SlowCheckInput {
             net_wait: Duration::from_secs(10),
             received_bytes: 10 * 60 * 1024, // 60 KiB/s
@@ -1703,7 +1690,6 @@ mod tests {
         })
         .is_none());
 
-        // STALLED threshold is min(5 KiB, remaining)
         assert_eq!(stall_threshold(Some(100_000), 10_000), 5 * 1024);
         assert_eq!(stall_threshold(Some(4_000), 1_000), 3_000);
         assert_eq!(stall_threshold(Some(4_000), 4_000), 0);
@@ -1760,6 +1746,13 @@ mod tests {
             stream.read_exact(&mut buf).await.unwrap();
             // Simulate 35s downstream decode/write/backpressure pause while stream is NOT polled
             tokio::time::advance(Duration::from_secs(35)).await;
+            let mut probe = [0u8; 64];
+            assert!(
+                tokio::time::timeout(Duration::from_secs(4), stream.read(&mut probe))
+                    .await
+                    .is_err(),
+                "35s downstream pause must not count toward net_wait"
+            );
             writer.write_all(&vec![2u8; 100 * 1024]).await.unwrap();
             writer.shutdown().await.unwrap();
             stream.read_exact(&mut buf).await.unwrap();
@@ -1795,11 +1788,12 @@ mod tests {
         //    and completes cleanly when allow_too_slow == false (budget exhausted).
         for allow_too_slow in [true, false] {
             let (mut writer, reader) = tokio::io::duplex(64 * 1024);
-            let total = 22 * 20 * 1024u64; // 440 KiB (~22s at 20 KiB/s -> >15s left at 20s if expected is larger)
+            // 800 KiB (~40s at 20 KiB/s -> 20s remaining at t=20s, exceeding the 15s exemption)
+            let total = 40 * 20 * 1024u64;
             let expected = 4 * 1024 * 1024u64;
             let writer_task = tokio::spawn(async move {
                 let chunk = vec![7u8; 20 * 1024];
-                let count = if allow_too_slow { 25 } else { 22 };
+                let count = if allow_too_slow { 25 } else { 40 };
                 for _ in 0..count {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     if writer.write_all(&chunk).await.is_err() {

@@ -75,6 +75,10 @@ async function testInstall(server) {
       throw new Error(verification.failed.join('; '));
     }
     assertDfs2BatchCoverage(server.dfs2State, 'DFS2 installation');
+    const deleteStatus = server.dfs2State.deleteRequests.at(-1)?.body?.status;
+    if (deleteStatus !== 'completed') {
+      throw new Error(`DFS2 installation DELETE status was ${deleteStatus}`);
+    }
   } finally {
     await cleanupTestDir(testDir);
   }
@@ -103,6 +107,10 @@ async function testUpdate(server) {
       )
     ) {
       throw new Error('DFS2 update did not complete the challenge flow');
+    }
+    const deleteStatus = server.dfs2State.deleteRequests.at(-1)?.body?.status;
+    if (deleteStatus !== 'completed') {
+      throw new Error(`DFS2 update DELETE status was ${deleteStatus}`);
     }
   } finally {
     await cleanupTestDir(testDir);

@@ -379,6 +379,46 @@ mod tests {
     }
 
     #[test]
+    fn decode_failure_flag_survives_pipe() {
+        use crate::fs::ClassifiedNetworkError;
+        use crate::utils::error::{is_decode_failure, tag_decode_failure};
+        use crate::utils::net_failure::{self, NetFailure};
+
+        let err = TACommandError::new(tag_decode_failure(anyhow::anyhow!("bad zstd block")));
+        let back = roundtrip(&PipeMsg::Err(
+            "d".into(),
+            IpcError::from_ta(&err),
+            network::Stats::default(),
+        ));
+        let PipeMsg::Err(_, ipc, _) = back else {
+            panic!("variant lost");
+        };
+        let ta = ipc.into_ta();
+        assert!(is_decode_failure(&ta.error));
+
+        let net_err = TACommandError::new(anyhow::Error::new(ClassifiedNetworkError {
+            failure: NetFailure::short_body(),
+            original_error: Box::new(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated",
+            )),
+            url: "http://cdn.example/pkg".into(),
+        }));
+        let back = roundtrip(&PipeMsg::Err(
+            "n".into(),
+            IpcError::from_ta(&net_err),
+            network::Stats::default(),
+        ));
+        let PipeMsg::Err(_, ipc, _) = back else {
+            panic!("variant lost");
+        };
+        let ta = ipc.into_ta();
+        assert!(!is_decode_failure(&ta.error));
+        let net = net_failure::find(&*ta.error).expect("network failure classification preserved");
+        assert_eq!(net.tag, "NET_SHORT_BODY");
+    }
+
+    #[test]
     fn operation_with_default_fields_roundtrip() {
         let op = IpcOperation::InstallFile(InstallFileArgs {
             mode: InstallFileMode::HybridPatch {
