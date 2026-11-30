@@ -5,8 +5,9 @@ use anyhow::Context;
 use windows::core::{s, w, HRESULT, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE,
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWM_SYSTEMBACKDROP_TYPE,
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWCP_ROUND, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWM_SYSTEMBACKDROP_TYPE,
+    DWM_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::Graphics::Gdi::{
     GetDC, GetDeviceCaps, MonitorFromPoint, ReleaseDC, UpdateWindow, HBRUSH, HMONITOR, LOGPIXELSX,
@@ -19,12 +20,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
     GetSystemMetrics, GetWindowLongPtrW, LoadCursorW, PostMessageW, PostQuitMessage,
     RegisterClassExW, SendMessageW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    GWLP_USERDATA, GWL_STYLE, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, SIZE_MINIMIZED, SM_CXSCREEN,
-    SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE,
-    SW_SHOW, SW_SHOWNA, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_SETICON,
-    WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW, WS_CAPTION, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_MAXIMIZE, WS_MINIMIZE, WS_MINIMIZEBOX,
-    WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    GWLP_USERDATA, GWL_STYLE, HICON, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT,
+    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL, IDC_ARROW, SC_MAXIMIZE, SC_SIZE,
+    SIZE_MINIMIZED, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_SHOW, SW_SHOWNA, WINDOW_EX_STYLE, WM_APP, WM_CLOSE,
+    WM_DESTROY, WM_DPICHANGED, WM_NCCALCSIZE, WM_NCHITTEST, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE,
+    WM_SYSCOMMAND, WNDCLASSEXW, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_MAXIMIZE, WS_MINIMIZE, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP,
+    WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
 
 use crate::utils::gui::is_dark_mode;
@@ -243,6 +246,15 @@ pub fn apply_mica(hwnd: HWND) {
                 size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
             )
         };
+        let corner = DWMWCP_ROUND;
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner as *const _ as *const _,
+                size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+            )
+        };
         let margins = MARGINS {
             cxLeftWidth: -1,
             cxRightWidth: -1,
@@ -340,16 +352,67 @@ pub fn minimize(hwnd: HWND) {
     }
 }
 
+fn is_borderless(hwnd: HWND) -> bool {
+    user_data(hwnd) != 0
+}
+
 pub fn set_decorations(hwnd: HWND, decorated: bool) {
-    let current = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
-    if decorated == (current & WS_CAPTION.0 != 0) {
+    let borderless = !decorated;
+    if is_borderless(hwnd) == borderless {
         return;
     }
+    let current = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
     let mut rect = RECT::default();
     unsafe {
         let _ = GetClientRect(hwnd, &mut rect);
     }
+    let client_w = rect.right - rect.left;
+    let client_h = rect.bottom - rect.top;
     let keep = current & (WS_VISIBLE.0 | WS_MINIMIZE.0 | WS_MAXIMIZE.0);
+
+    set_user_data(hwnd, borderless as isize);
+
+    if is_win11() {
+        // Win11 borderless uses WS_POPUP | WS_THICKFRAME (without WS_CAPTION) so
+        // DWM draws native rounded corners, window shadow, and Mica without
+        // painting native caption buttons behind the transparent WebView.
+        // WM_NCCALCSIZE removes the frame, and WM_NCHITTEST / WM_SYSCOMMAND
+        // keep the window fixed-size.
+        let style = if decorated {
+            (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX).0
+        } else {
+            (WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX).0
+        } | keep;
+        let win_style = windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(style);
+        let (outer_w, outer_h) = if decorated {
+            let mut outer = RECT {
+                left: 0,
+                top: 0,
+                right: client_w,
+                bottom: client_h,
+            };
+            unsafe {
+                let _ = AdjustWindowRectEx(&mut outer, win_style, false, no_redirection_bitmap());
+            }
+            (outer.right - outer.left, outer.bottom - outer.top)
+        } else {
+            (client_w, client_h)
+        };
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                outer_w,
+                outer_h,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED,
+            );
+        }
+        return;
+    }
+
     let new_style = if decorated {
         (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX).0
     } else {
@@ -361,8 +424,8 @@ pub fn set_decorations(hwnd: HWND, decorated: bool) {
         let mut outer = RECT {
             left: 0,
             top: 0,
-            right: rect.right - rect.left,
-            bottom: rect.bottom - rect.top,
+            right: client_w,
+            bottom: client_h,
         };
         let _ = AdjustWindowRectEx(&mut outer, win_style, false, no_redirection_bitmap());
         let _ = SetWindowPos(
@@ -413,6 +476,23 @@ pub fn is_color_theme_change(lparam: LPARAM) -> bool {
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
+        WM_NCCALCSIZE if is_win11() && is_borderless(hwnd) => LRESULT(0),
+        WM_NCHITTEST if is_win11() && is_borderless(hwnd) => {
+            let hit = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            match hit.0 as u32 {
+                HTLEFT | HTRIGHT | HTTOP | HTTOPLEFT | HTTOPRIGHT | HTBOTTOM | HTBOTTOMLEFT
+                | HTBOTTOMRIGHT => LRESULT(HTCLIENT as isize),
+                _ => hit,
+            }
+        }
+        WM_SYSCOMMAND if is_win11() && is_borderless(hwnd) => {
+            let cmd = (wparam.0 & 0xfff0) as u32;
+            if cmd == SC_SIZE || cmd == SC_MAXIMIZE {
+                LRESULT(0)
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
         // the UI loop decides: a running session asks first
         WM_CLOSE => {
             unsafe {
