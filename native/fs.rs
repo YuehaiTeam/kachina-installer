@@ -333,7 +333,6 @@ impl<S> NetworkInsightStream<S> {
         net_wait: Duration,
         current_bytes: u64,
     ) -> Option<(NetFailure, &'static str)> {
-        // 1. DOWNLOAD_STALLED detection (always active, using wait-for-network time)
         if net_wait >= self.stall_window_start_wait + STALL_WINDOW {
             let progress = current_bytes.saturating_sub(self.stall_window_start_bytes);
             let threshold = stall_threshold(self.expected, current_bytes);
@@ -351,7 +350,6 @@ impl<S> NetworkInsightStream<S> {
             self.stall_window_start_bytes = current_bytes;
         }
 
-        // 2. DOWNLOAD_TOO_SLOW detection (regular, >10 MiB)
         let Some(guard) = &self.active_guard else {
             return None;
         };
@@ -1594,15 +1592,13 @@ mod tests {
         })
         .is_some());
 
-        // Large-part rule (>10 MiB, < 100 KiB/s at 20s) cuts whenever remaining time > 15s and speed < ref/4.
         let large = SlowCheckInput {
             net_wait: Duration::from_secs(20),
-            received_bytes: 20 * 60 * 1024, // 60 KiB/s (>= 30 KiB/s regular, < 100 KiB/s large)
+            received_bytes: 20 * 60 * 1024,
             expected_bytes: Some(12 * 1024 * 1024),
             ..base
         };
         assert!(evaluate_slow_cutoff(large).is_some());
-        // 9 MiB of 12 MiB received (~51s remaining at 60 KiB/s) exceeds the 15s exemption.
         assert!(evaluate_slow_cutoff(SlowCheckInput {
             net_wait: Duration::from_secs(150),
             received_bytes: 9 * 1024 * 1024,
@@ -1610,7 +1606,6 @@ mod tests {
             ..base
         })
         .is_some());
-        // Large-part rule respects ref/4 guardrail (60 KiB/s vs ref=200 KiB/s -> ref/4=50 KiB/s)
         assert!(evaluate_slow_cutoff(SlowCheckInput {
             ref_speed_bps: (200 * 1024) as f64,
             ..large
@@ -1643,11 +1638,9 @@ mod tests {
             false,
         )
         .unwrap();
-        // Establish fast reference speed (2 MiB/s) so ref/4 = 512 KiB/s
         ctx.session
             .record_completed_part(2 * 1024 * 1024, Duration::from_secs(1));
 
-        // 1) Downstream backpressure pause (35s between reads) must NOT count as net_wait.
         {
             let (mut writer, reader) = tokio::io::duplex(256 * 1024);
             let mut stream = NetworkInsightStream::new(
@@ -1663,7 +1656,6 @@ mod tests {
             writer.write_all(&vec![1u8; 100 * 1024]).await.unwrap();
             let mut buf = vec![0u8; 100 * 1024];
             stream.read_exact(&mut buf).await.unwrap();
-            // Simulate 35s downstream decode/write/backpressure pause while stream is NOT polled
             tokio::time::advance(Duration::from_secs(35)).await;
             let mut probe = [0u8; 64];
             assert!(
@@ -1679,7 +1671,6 @@ mod tests {
             assert_eq!(stream.read(&mut eof).await.unwrap(), 0);
         }
 
-        // 2) Zero-byte hang triggers STALLED via timer at 5s even when no bytes arrive.
         {
             let (_writer, reader) = tokio::io::duplex(64 * 1024);
             let mut stream = NetworkInsightStream::new(
@@ -1690,7 +1681,7 @@ mod tests {
                 tokio::time::Instant::now(),
                 Some(2048),
                 false,
-                None, // even with TOO_SLOW disabled, STALLED still fires
+                None, // NET_STALLED still fires when NET_TOO_SLOW is disabled
             );
             let mut buf = [0u8; 64];
             let err = stream.read(&mut buf).await.unwrap_err();
@@ -1700,7 +1691,6 @@ mod tests {
             );
         }
 
-        // 2b) Hanging after delivering all declared bytes without EOF also triggers NET_STALLED.
         {
             let (mut writer, reader) = tokio::io::duplex(64 * 1024);
             let mut stream = NetworkInsightStream::new(
@@ -1724,11 +1714,8 @@ mod tests {
             );
         }
 
-        // 3) Slow drip-feed (20 KiB/s) triggers TOO_SLOW at 20s when allow_too_slow == true,
-        //    and completes cleanly when allow_too_slow == false (budget exhausted).
         for allow_too_slow in [true, false] {
             let (mut writer, reader) = tokio::io::duplex(64 * 1024);
-            // 800 KiB (~40s at 20 KiB/s -> 20s remaining at t=20s, exceeding the 15s exemption)
             let total = 40 * 20 * 1024u64;
             let expected = 4 * 1024 * 1024u64;
             let writer_task = tokio::spawn(async move {

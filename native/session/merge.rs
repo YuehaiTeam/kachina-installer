@@ -8,8 +8,9 @@ use crate::utils::metadata::{FileMeta, PatchInfo};
 use super::download_plan::{self, Input, Range};
 
 /// Where a single file's content comes from. [`plan_tasks`] decides it once;
-/// the DFS2 range declaration and the executor read it. A diff that cannot be
-/// resolved, and every retry, fetch the whole file instead.
+/// the DFS2 range declaration and the executor read it. An unresolvable diff,
+/// a patch decode failure, or a failed local read in an online session falls
+/// back to fetching the whole file instead.
 #[derive(Debug, Clone)]
 pub enum FileSource {
     /// A block embedded in this installer.

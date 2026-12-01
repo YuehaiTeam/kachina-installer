@@ -1332,7 +1332,6 @@ mod tests {
         .unwrap();
         let s = &ctx.session;
 
-        // Active body-phase fair share: two streams (2 MiB/s and 200 KiB/s -> mean 1.1 MiB/s)
         let g1 = s.register_active_stream();
         let g2 = s.register_active_stream();
         g1.stats().update(2 * 1024 * 1024, Duration::from_secs(1));
@@ -1340,16 +1339,12 @@ mod tests {
         let expected_fair = (2 * 1024 * 1024 + 200 * 1024) as f64 / 2.0;
         assert!((s.reference_speed() - expected_fair).abs() < 1.0);
 
-        // Tiny fast part (< 1 MiB and < 2s) and zero-net-wait parts must NOT enter completed median
         s.record_completed_part(100 * 1024, Duration::from_millis(500));
         s.record_completed_part(4 * 1024 * 1024, Duration::ZERO);
         assert!((s.reference_speed() - expected_fair).abs() < 1.0);
 
-        // Qualified completed parts: 2 MiB in 1s (2 MiB/s) and 4 MiB in 1s (4 MiB/s) -> median 3 MiB/s
         s.record_completed_part(2 * 1024 * 1024, Duration::from_secs(1));
         s.record_completed_part(4 * 1024 * 1024, Duration::from_secs(1));
-        // Even after fast active stream finishes leaving only the slow 200 KiB/s stream,
-        // completed median (3 MiB/s) keeps `ref` from collapsing.
         drop(g1);
         let expected_median = 3.0 * 1024.0 * 1024.0;
         assert!((s.reference_speed() - expected_median).abs() < 1.0);
@@ -1371,7 +1366,6 @@ mod tests {
         let packed = Arc::new(zstd::encode_all(data.as_slice(), 1).unwrap());
         let len = packed.len() as u64;
         let parts = [(0u64, len)];
-        // First request hands out half the compressed bytes then drops; second sends full part
         let cut = packed.len() / 2;
         let (url, requests, server) =
             range_server(
@@ -1407,7 +1401,6 @@ mod tests {
         run.result.unwrap();
         assert_eq!(tokio::fs::read(&target).await.unwrap(), data);
         assert_eq!(requests.lock().unwrap().get(&0), Some(&2));
-        // File progress must advance monotonically and never double-count the skipped bytes.
         let last = snaps.last().expect("progress snapshots emitted");
         assert!(last.finished);
         assert_eq!(last.completed, data.len() as u64);
@@ -1441,11 +1434,10 @@ mod tests {
         let packed_srv = packed.clone();
         let (url, requests, server) = custom_range_server(packed.len(), move |start, end, nth| {
             let mut slice = packed_srv[start..=end].to_vec();
-            // Attempt 1 of part 1 returns corrupt zstd block header (decode-side error before part 2 is requested).
             if start as u64 == third && nth == 1 {
                 slice[header - start] |= 0b110;
             }
-            // Attempt 1 of part 2 truncates (download-side error): succeeds ONLY if part 2 was NOT deducted on decode error!
+            // Truncate part 2's first request so it can only pass if the earlier decode failure left part 2's budget intact.
             if start as u64 == 2 * third && nth == 1 {
                 slice.truncate(16);
             }
@@ -1464,7 +1456,7 @@ mod tests {
                 dl_dir: dir.to_string_lossy().into_owned(),
                 prefetch_bytes: 0, // disable prefetch so part 2 is unrequested during attempt 1
                 slow_speed_bytes: 30 * 1024,
-                max_retries: 1, // N = 1 -> each part allowed at most 2 requests
+                max_retries: 1,
             },
             sliced_args(&parts, &target, data.len()),
         )
@@ -1506,10 +1498,8 @@ mod tests {
         let (url, _, server) = custom_range_server(len, move |start, end, nth| {
             let mut slice = packed_srv[start..=end].to_vec();
             if nth == 1 {
-                // First request delivers clean first half then cuts off (download-side)
                 slice.truncate(mid);
             } else {
-                // Resumed request delivers corrupt block header in the second half (decode-side)
                 slice[bad_header - start] |= 0b110;
             }
             slice
@@ -1540,7 +1530,6 @@ mod tests {
             "both requests must be recorded: {:?}",
             run.insights
         );
-        // Request 1 failed on download-side (truncated), Request 2 delivered bad data and gets HASH_MISMATCH
         assert_ne!(run.insights[0].error.as_deref(), Some(HASH_MISMATCH));
         assert!(run.insights[0].error.is_some());
         assert_eq!(run.insights[1].error.as_deref(), Some(HASH_MISMATCH));
@@ -1609,7 +1598,8 @@ mod tests {
             let _ = (&mut hold_rx).await;
         });
 
-        let dir = std::env::temp_dir().join(format!("kachina-q102-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("kachina-prefetch-cancel-{}", uuid::Uuid::new_v4()));
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let id = uuid::Uuid::new_v4().to_string();
         begin(Config {

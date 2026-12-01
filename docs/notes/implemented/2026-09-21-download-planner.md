@@ -26,7 +26,7 @@ DFS2 metadata 请求（[`get_dfs2_metadata`](../../../native/dfs.rs)）在读取
 | `Dfs-Preferred-Part-Upper-Bytes` | `upper` | 均分大文件时的目标下界；也是合并组的硬上限 | 25MiB |
 | `Dfs-Preferred-Part-Lower-Bytes` | `lower` | 小文件组包的目标大小 | 10MiB |
 | `Dfs-Download-Concurrency` | `concurrency` | 本次下载会话的总在途数据请求数 | 16 |
-| `Dfs-Slow-Speed-Bytes` | `slow_speed_bytes` | 常规慢流掐断下限（0 关闭全部 `TOO_SLOW`，非 0 夹紧至 10KiB/s–100KiB/s） | 30KiB/s |
+| `Dfs-Slow-Speed-Bytes` | `slow_speed_bytes` | 常规慢流掐断下限（0 关闭全部 `NET_TOO_SLOW` 掐断，非 0 夹紧至 10KiB/s–100KiB/s；累计等网满 20s 后生效） | 30KiB/s |
 | `Dfs-Max-Retries` | `max_retries` | 分片重试预算 `N`（限幅 0–4） | 2 |
 
 三个大小字段作为一组生效：必须都能解析，且满足 `0 < lower <= upper <= maximum`，否则整组使用默认值。`maximum` 超过 256MiB 时三个值按 `256MiB / maximum` 等比例缩小；缩放后（或不需缩放时）`lower` 小于 1MiB 则整组使用默认值。并发建议独立解析，0 被忽略，上限 16。慢流下限与重试次数各自独立解析。建议按会话固定，范围清单在创建 DFS2 会话之前形成，传输中不重新分片。
@@ -49,7 +49,7 @@ DFS2 metadata 请求（[`get_dfs2_metadata`](../../../native/dfs.rs)）在读取
 
 ### DFS2 申报与 URL 解析
 
-[`dfs2_ranges`](../../../native/session/merge.rs) 按计划申报执行器可能请求的范围。文件的完整数据按 `Policy` 申报切片范围：计划下载、来源切换（补丁解码失败转整文件、内嵌块转在线）与合并成员回退均按 `Policy` 切片请求。单文件任务另申报计划中的 diff（混合补丁或磁盘补丁）。合并任务申报整组范围与每个成员的完整数据，不申报成员的 diff，成员失败后只按完整文件回退。含安装器映像的文件另申报安装器前缀。内嵌完整文件只在会话装在线版本、且已有其他范围要申报时，申报一段完整范围供重试使用。范围排序去重后用于创建 DFS2 会话。
+[`dfs2_ranges`](../../../native/session/merge.rs) 按计划申报执行器可能请求的范围。文件的完整数据按 `Policy` 申报切片范围：计划下载、来源切换（补丁解码失败转整文件、内嵌块转在线）与合并成员回退均按 `Policy` 切片请求。单文件任务另申报计划中的 diff（混合补丁或磁盘补丁）。合并任务申报整组范围与每个成员的完整数据，不申报成员的 diff，成员失败后只按完整文件回退。含安装器映像的文件另申报安装器前缀。内嵌完整文件只在会话装在线版本、且已有其他范围要申报时，按 `Policy` 申报切片范围供在线回退使用。范围排序去重后用于创建 DFS2 会话。
 
 计划不保存 URL。每个数据请求先取得请求名额，再通过 `ipc::download::resolve` 请求范围 URL：直接模式经进程内通道，提权模式经管道发给会话。会话的 `resolve_in_windows` 把 50ms 内到达的请求合为一批，每来一个新请求重新计时，窗口结束时经批量接口一次取回；批量响应中单个范围失败只使该请求失败，整个批量请求失败则窗口内的请求全部失败。重试时重新解析 URL。范围响应核对状态码 206、`Content-Range` 与长度，响应体的长度由网络流核对（规则见 [UI 契约](./2026-09-02-ui-contract.md)的错误码一节），最终文件仍执行哈希校验。
 
@@ -61,7 +61,7 @@ DFS2 metadata 请求（[`get_dfs2_metadata`](../../../native/dfs.rs)）在读取
 
 ### 切片读取
 
-[`sliced`](../../../native/ipc/download.rs) 按片序经一个容量为两块的通道向 Zstd 或补丁流供给数据，第一片直接从网络读取。读取每一片时，若磁盘预算能整块预留，就把其后最多两片预取到 `<staging>/dl/<uuid>.part`；没有预取的片在轮到时直接从网络读取。预取片收满声明长度后才可读，读完即删除并归还预算，不逐片 `sync_all`，不进入提交 journal。
+[`stream_parts`](../../../native/ipc/download.rs) 按片序经一个容量为两块的通道向 Zstd 或补丁流供给数据，第一片直接从网络读取。读取每一片时，若磁盘预算能整块预留，就把其后最多两片预取到 `<staging>/dl/<uuid>.part`；没有预取的片在轮到时直接从网络读取。预取片收满声明长度后才可读，读完即删除并归还预算，不逐片 `sync_all`，不进入提交 journal。
 
 每个流式来源按实际 HTTP 请求记录交付的逻辑字节区间（`DeliveredInsight`），续传后的多次请求各自保留并在坏数据落入对应区间时精确归责。解码器拒绝数据时（`HASH_MISMATCH`），[`install_file.rs`](../../../native/ipc/install_file.rs) 按解码器停下的位置把码记在可能送来这段数据的片上：停下处之前 `UNDECODABLE_REACH`（两个 zstd 块加读缓冲，约 264KiB）以内的片。解码器读到数据末尾帧还没完，或文件的 hash 不符时，坏数据的位置无从推定，码记在每一片上。
 
@@ -69,13 +69,13 @@ DFS2 metadata 请求（[`get_dfs2_metadata`](../../../native/dfs.rs)）在读取
 
 ### 重试与回退
 
-执行器按分片计 `1 + N` 预算（`N` 由 `Policy.max_retries` 决定）：下载侧出错对正在消费的分片重新请求并跳过已交出字节、预取分片截断重写，仅扣该分片 1 次；解码侧出错整文件重来，仅对已请求过的分片各扣 1 次；补丁解码失败转整文件与内嵌块转在线属于来源切换，不计入 `N` 且照常按 `Policy` 切片；预算耗尽后仅 `TOO_SLOW` 不再掐断并允许继续跑完，`STALLED` 及其他网络错误判失败；磁盘满、文件 IO 失败、权限不足和用户取消不重试。
+执行器按分片计 `1 + N` 预算（`N` 由 `Policy.max_retries` 决定）：下载侧出错对正在消费的分片重新请求并跳过已交出字节、预取分片截断重写，仅扣该分片 1 次；解码侧出错整文件重来，仅对已请求过的分片各扣 1 次；补丁解码失败转整文件与内嵌块转在线属于来源切换，不计入 `N` 且照常按 `Policy` 切片；预算耗尽后仅 `NET_TOO_SLOW` 不再掐断并允许继续跑完，`NET_STALLED` 及其他网络错误判失败；磁盘满、文件被占用、文件 IO 失败、权限不足和用户取消不重试。
 
-合并请求在第一个成员完成之前出现下载侧出错时整组重试并扣预算，耗尽后全部成员回退；后续成员下载侧或任意成员解码出错时，完成校验的成员保留，失败成员退回逐个按 `Policy` 切片下载（沿用合并组已用次数再扣 1，区间无法满足退回不扣）。
+合并请求在建流或读取第一个成员字节时出现下载侧出错时整组重试并扣预算，预算耗尽直接失败；收到 `ERR_RANGE_NOT_SATISFIABLE` 时直接由全部成员按 `Policy` 切片回退（透传合并组已用次数，本次拒绝不额外扣减）；读取后续成员下载侧出错或任意成员解码出错时，完成校验的成员保留，失败成员退回逐个按 `Policy` 切片下载（补丁成员解码失败属来源切换不扣预算，其余沿用合并组已用次数再扣 1）。
 
 ### 提权分工与 IPC
 
-私有 IPC 以会话为单位开启、取消和结束下载：`BeginDownload`（会话标识、并发、`dl\` 目录、预取预算）、`CancelDownload`、`EndDownload`；每个文件操作包在 `Download(Job, op)` 中执行，`Job` 指明会话与大小类别。范围 URL 请求与回复是管道上的独立消息，只传范围、URL、进度和结果，压缩数据与临时文件读取不经 IPC 转发。逻辑任务名额在会话进程，请求名额与磁盘预算在执行进程。
+私有 IPC 以会话为单位开启、取消和结束下载：`BeginDownload`（会话标识、并发、`dl\` 目录、预取预算、慢流下限、重试预算）、`CancelDownload`、`EndDownload`；每个文件操作包在 `Download(Job, op)` 中执行，`Job` 指明会话与大小类别。范围 URL 请求与回复是管道上的独立消息，只传范围、URL、进度和结果，压缩数据与临时文件读取不经 IPC 转发。逻辑任务名额在会话进程，请求名额与磁盘预算在执行进程。
 
 ### 进度与诊断
 
@@ -89,7 +89,7 @@ UI 的文件总数和完成量按目标文件统计，切片不增加文件条�
 - 客户端重新读取或补发 builder 的分类信息：包内已清除该字段，而实际偏移足以利用现有排列。增加包字段会扩大兼容性工作且不改善实际布局。
 - 全部切片缓存于内存：节点速度不均时内存占用较高；严格背压又可能限制预取收益。固定落盘提供明确资源上限，第一片直供保留下载与解码重叠。
 - 下载完整压缩文件后再解码：实现更简单，但第一片也要落盘，且解码不能及时开始。顺序流适配器保留现有解码器。
-- 每个切片边接收边供给解码器并支持任意中途续传：可以减少落盘等待，但片级重试需要维护精确消费位置。只对未供给字节的片重试，已经供给的失败转整文件回退，失败状态更少。
+- 正在消费的分片在已交付字节后失败直接整文件单流回退：实现更简单，但单次断流会丢弃整文件进度并绕过单片上限；当前改为按已交付字节数跳过续传，仅在解码侧失败时整文件重来。
 - 引入 `multipart/byteranges` 响应：多个独立 Range 请求已经可以利用不同节点，不需要恢复[已移除的 multipart 解析器](./2026-08-28-drop-multipart-download.md)。
 - 安装过程中持续接受新建议并重分片：增加范围申报、在途任务和临时数据处理的状态。会话开始时固定建议能先验证主要收益。
 
@@ -105,13 +105,13 @@ UI 的文件总数和完成量按目标文件统计，切片不增加文件条�
 | 纯内嵌安装不产生网络操作；混合处理计入网络预算；长度未知的来源使用单流；相同 payload 的多个目标都完成校验 | 部分：`skip_ranges_for_embedded_files`、`patch_declares_delta_and_full_file`、`installer_declares_prefix`、`install_file.rs` 的 `local_reads_do_not_take_a_request_slot`，相同内容的目标见上一行。长度未知的来源没有测试 |
 | 大小预算和总预算成立；不同活动文件先获得名额；无空间等待死锁 | 未覆盖：没有调度器或 `limits` 的单测 |
 | 第一片直接读取、后续片落盘、按原字节顺序解码、读完释放 | 部分：`sliced_zstd_retries_range_and_cleans_prefetch`（30 万字节不可压缩数据经 Zstd 压缩后切成多片，本地 HTTP 服务器提供范围；输出与原数据一致，`dl\` 目录在结束后为空）。乱序完成与预算不足改为直供没有测试 |
-| 片级重试次数正确；失败只回退所属文件；单流回退不再进入分片 | 部分：同一测试中第二片在 32 字节后断流，该片被请求两次后成功；首片已供给后的整文件回退见 e2e `test:online-install-dfs2-sliced`。预取片第二次失败没有测试 |
+| 片级重试次数正确；失败只回退所属文件 | 部分：同一测试中第二片在 32 字节后断流，该片被请求两次后成功；首片断流后的同区间分片重试见 e2e `test:online-install-dfs2-sliced`，解码侧整文件重来与预算上限见 `decode_side_retry_deducts_only_requested_parts_and_respects_budget` 与 `budget_exhausted_fails_on_hard_error_and_respects_max_retries` |
 | 合并请求部分成员成功后失败 | 未覆盖：没有 Rust 测试 |
 | 等待网络名额时取消的请求不取 URL；取消唤醒读取方 | PASS：`cancel_while_waiting_for_slot_requests_no_url`、`network.rs` 的 `failed_operation_keeps_final_counts_and_cancellation_wakes_reader`、`cancelled_chunk_cancels_the_merged_request`。提权模式下的取消控制消息没有测试 |
 | DFS2 安装与更新中，实际下载的每个范围都由批量接口取得 URL，批量取过的每个范围都被下载，批量取的每个范围都在创建会话时申报过 | PASS：e2e `test:dfs2`（`online-install-dfs2`、`online-update-dfs2`、`online-install-dfs2-sliced`）经 `assertDfs2BatchCoverage` 核对这三条，且没有单个 URL 接口调用 |
 | 网络量等于各请求尝试的实际接收量；临时文件读取不重复计数；文件数不随切片增加 | PASS：切片测试断言网络字节等于压缩长度加断流前的 32 字节、结束后无活动请求；`network.rs` 的两项测试；`file_progress_keeps_attempt_work_and_ignores_late_snapshots` |
 | 错误 `Content-Range`、短响应、不同版本数据哈希不匹配 | PASS：`net_failure.rs` 的 `bodies_off_the_declared_length`（错误 `Content-Range` → `NET_BAD_RANGE`，chunked 短响应 → `NET_SHORT_BODY`，多出的响应体 → `NET_LONG_BODY`）；`bad_sliced_data_is_recorded_on_the_part_that_sent_it`（6MiB 数据压成一帧后切三片，中间片一个块头改成保留类型时只有中间片的 insight 为 `HASH_MISMATCH`；数据正确而期望 hash 不符时三片都是）。不同版本数据由 hash 核对拦下，没有单独测试 |
-| DFS2 聚合场景：任意 range 申报、跨节点切片、片级重试、整文件回退 | 部分：e2e `test:online-install-dfs2-sliced`（测试 server 发 1MiB 大小建议）：约 3.0MiB 的 app.exe 按不超过 1MiB 的片请求，首片断开后整段取回。跨节点切片没有测试 |
+| DFS2 聚合场景：任意 range 申报、跨节点切片、片级重试 | 部分：e2e `test:online-install-dfs2-sliced`（测试 server 发 1MiB 大小建议）：约 3.0MiB 的 app.exe 按不超过 1MiB 的片请求，首片断开后同区间分片重试完成且不回退整文件，并覆盖 `Dfs-Max-Retries: 0` 首片断流失败上报 `DELETE status = failed`。跨节点切片没有测试 |
 | 三类输入对照规划器之前的实现：完成时间、收尾耗时、请求数、实际字节、内存、临时磁盘峰值、release 二进制体积 | 未进行 |
 | builder 产物等效、旧版读取同一包 | 规划器不改 builder，本 note 没有单独验证 |
 
@@ -243,7 +243,7 @@ UI 的文件总数和完成量按目标文件统计，切片不增加文件条�
 - 切片落盘增加压缩字节的一次磁盘写入和读取，在机械硬盘或磁盘已饱和的设备上可能抵消网络并行收益。顺序解码可能被靠前的慢切片阻塞；执行器不发重复竞速请求，网络足够快而解码受限时，增加切片不会继续提速。
 - 小文件取舍偏向减少请求，不能保证每个网络环境下最短耗时。服务端建议在一次安装中可能过时；这些影响只是性能退化，不改变文件内容、提交安全性或成功判定。
 - 每个文件的来源只在规划时确定一次。计划中的 diff 解析失败时直接取完整文件，不尝试其他补丁；合并成员失败后只按完整文件回退，不用它的 diff。执行时的切片与申报的切片都由会话的 `Policy` 算出。
-- 重试仍分散在两处：合并请求的嵌套重试，和 `install_one` 最多三次的尝试循环；没有统一的有界重试状态。
+- 重试预算统一由 `Policy.max_retries`（`1 + N`）约束，但执行点仍分布在分片流（下载侧续传与预取重写）、单文件安装（解码侧整文件重来与未声明长度补丁短响应重试）、合并组重试与来源解析四处。
 - IPC 以会话为单位开关下载、逐个文件包装操作；范围 URL 请求不带计划或批次标识。逻辑任务名额与请求名额分处会话进程和执行进程。
 - 名额分配只有"先给每个任务第一个请求"一条公平规则，其余按信号量先到先得，没有优先解码器当前所需范围、也没有按文件轮转。`concurrency` 为 1 时请求名额只有一个，会话侧仍可同时运行一个大任务和一个小任务。
 - 空间检查只计入原文件大小，预取预算取剩余空间且不超过 256MiB；256MiB 是否足够没有测量。

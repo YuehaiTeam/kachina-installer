@@ -1918,7 +1918,6 @@ mod tests {
         );
         assert!(is_fatal_local_or_cancel(&read_back));
 
-        // Network failure in write_patched must NOT be misclassified as FILE_IO_FAILED.
         struct NetFail;
         impl Read for NetFail {
             fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
@@ -1949,7 +1948,6 @@ mod tests {
         assert!(!matches!(extract(&net_err), Extracted::Coded(c) if c.code == FILE_IO_FAILED));
         assert!(!is_fatal_local_or_cancel(&net_err));
 
-        // Local I/O failure inside write_patched (e.g. old reader returning StorageFull) gets DISK_FULL.
         struct FullOld;
         impl Read for FullOld {
             fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
