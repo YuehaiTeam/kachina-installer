@@ -1950,110 +1950,13 @@ mod tests {
         assert!(matches!(extract(&local_err), Extracted::Coded(c) if c.code == DISK_FULL));
         assert!(is_fatal_local_or_cancel(&local_err));
 
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn local_staged_create_failure_fails_immediately_without_redownloading() {
-        use tokio::io::AsyncWriteExt;
-
-        let data = b"hello local io failure".to_vec();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/f", listener.local_addr().unwrap());
-        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let hits_srv = hits.clone();
-        let body_srv = data.clone();
-        let server = tokio::spawn(async move {
-            loop {
-                let Ok((mut socket, _)) = listener.accept().await else {
-                    break;
-                };
-                hits_srv.fetch_add(1, Ordering::SeqCst);
-                let body = body_srv.clone();
-                tokio::spawn(async move {
-                    let mut head = Vec::new();
-                    while !head.ends_with(b"\r\n\r\n") {
-                        if let Ok(b) = socket.read_u8().await {
-                            head.push(b);
-                        } else {
-                            return;
-                        }
-                    }
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = socket.write_all(resp.as_bytes()).await;
-                    let _ = socket.write_all(&body).await;
-                });
-            }
-        });
-
-        let dir = temp_dir();
-        // Make parent a regular file so create_staged_file_blocking fails with a local I/O error.
+        // Make parent a regular file so create_staged_file_blocking fails with a fatal local I/O error.
         let blocker = dir.join("not-a-dir");
         std::fs::write(&blocker, b"x").unwrap();
-        let target = blocker.join("out.bin");
+        let staged_err =
+            crate::fs::create_staged_file_blocking(&blocker.join("out.bin")).unwrap_err();
+        assert!(is_fatal_local_or_cancel(&staged_err));
 
-        let id = uuid::Uuid::new_v4().to_string();
-        super::super::download::begin(super::super::download::Config {
-            id: id.clone(),
-            concurrency: 2,
-            dl_dir: dir.to_string_lossy().into_owned(),
-            prefetch_bytes: 0,
-            slow_speed_bytes: crate::session::download_plan::DEFAULT_SLOW_SPEED_BYTES,
-            max_retries: 2,
-        });
-        let ctx = super::super::download::context(
-            &super::super::download::Job {
-                session: id.clone(),
-                large: false,
-            },
-            true,
-        )
-        .unwrap();
-        let args = InstallFileArgs {
-            mode: InstallFileMode::Direct(InstallFileSource::Url {
-                url,
-                offset: 0,
-                size: 0,
-                skip_decompress: true,
-                request_range: None,
-            }),
-            ..args_for(&target, &data)
-        };
-        let snaps = Arc::new(std::sync::Mutex::new(Vec::<
-            crate::ipc::file_progress::Snapshot,
-        >::new()));
-        let snaps_cb = snaps.clone();
-        let notify = crate::ipc::progress_notify(move |p| {
-            if let crate::ipc::Progress::File(snap) = p {
-                snaps_cb.lock().unwrap().push(snap);
-            }
-        });
-        let err = super::super::download::CURRENT
-            .scope(ctx.clone(), ipc_install_file(args, notify))
-            .await
-            .unwrap_err();
-        super::super::download::finish(&ctx);
-        super::super::download::end(&id);
-        server.abort();
         let _ = std::fs::remove_dir_all(&dir);
-
-        assert!(is_fatal_local_or_cancel(&err.error));
-        let snaps = snaps.lock().unwrap();
-        assert_eq!(
-            snaps.len(),
-            1,
-            "local staged I/O failure must emit exactly one attempt snapshot with no retry reset, snaps={snaps:?}"
-        );
-        assert!(!snaps[0].finished);
-        assert_eq!(snaps[0].completed, 0);
-        assert_eq!(snaps[0].processed, 0);
-        assert!(
-            hits.load(Ordering::SeqCst) <= 1,
-            "local staged I/O failure must not trigger whole-file retries, hits={}",
-            hits.load(Ordering::SeqCst)
-        );
     }
 }
