@@ -81,7 +81,58 @@ impl Reporter {
             state.snapshot.completed = 0;
         });
     }
+    /// Resets only the current segment's visible progress back to `state.base`
+    /// for a segment retry while keeping `processed` monotonic and advancing `sequence`.
+    pub fn reset_segment(&self) {
+        self.update(|state| {
+            state.done = 0;
+            state.snapshot.completed = state.base;
+        });
+    }
     pub fn finish(&self) {
         self.update(|state| state.snapshot.finished = true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reset_segment_preserves_base_while_reset_clears_whole_file() {
+        let snaps = Arc::new(Mutex::new(Vec::<Snapshot>::new()));
+        let snaps_cb = snaps.clone();
+        let notify = crate::ipc::progress_notify(move |p| {
+            if let Progress::File(snap) = p {
+                snaps_cb.lock().unwrap().push(snap);
+            }
+        });
+        let reporter = Reporter::new(150, notify);
+
+        reporter.segment();
+        reporter.bytes(100);
+        reporter.segment();
+        reporter.bytes(30);
+        reporter.reset_segment();
+        reporter.bytes(50);
+        reporter.reset();
+
+        let snaps = snaps.lock().unwrap();
+        // After base segment (100) + diff attempt 1 (30) -> reset_segment rolls back only diff.
+        let after_seg_reset = &snaps[4];
+        assert_eq!(after_seg_reset.completed, 100);
+        assert_eq!(after_seg_reset.processed, 130);
+        assert!(after_seg_reset.sequence > snaps[3].sequence);
+
+        // Diff retry reports 50 -> completed reaches 150, processed accumulates monotonically.
+        let after_retry = &snaps[5];
+        assert_eq!(after_retry.completed, 150);
+        assert_eq!(after_retry.processed, 180);
+
+        // Whole-file reset still clears base and completed to 0 while keeping processed monotonic.
+        let after_full_reset = &snaps[6];
+        assert_eq!(after_full_reset.completed, 0);
+        assert_eq!(after_full_reset.processed, 180);
+        assert!(after_full_reset.sequence > after_retry.sequence);
     }
 }

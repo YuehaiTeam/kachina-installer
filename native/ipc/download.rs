@@ -499,11 +499,23 @@ fn record_open_result(
     }
 }
 
-/// Opens one resolved range after taking a concurrency slot, marking
-/// `state.requested[index]` once the slot is acquired and the job is still live.
-async fn open_resolved_part(
-    offset: u64,
-    len: u64,
+enum PartTarget<'a> {
+    Resolved {
+        offset: u64,
+        len: u64,
+    },
+    Url {
+        url: &'a str,
+        offset: usize,
+        size: usize,
+        request_range: Option<&'a str>,
+    },
+}
+
+/// Acquires a concurrency slot, checks cancellation, marks `state.requested[index]`
+/// once the job is still live, opens the HTTP stream, and records its insight.
+async fn open_part(
+    target: PartTarget<'_>,
     allow_too_slow: bool,
     state: &Arc<Mutex<PartRunState>>,
     index: usize,
@@ -514,12 +526,25 @@ async fn open_resolved_part(
         return Err(crate::utils::code::Cancelled.into());
     }
     state.lock().unwrap().requested[index] = true;
-    let url = resolve(offset, len).await?;
+    let (url, offset, size, request_range): (std::borrow::Cow<'_, str>, _, _, _) = match target {
+        PartTarget::Resolved { offset, len } => (
+            std::borrow::Cow::Owned(resolve(offset, len).await?),
+            usize::try_from(offset)?,
+            usize::try_from(len)?,
+            None,
+        ),
+        PartTarget::Url {
+            url,
+            offset,
+            size,
+            request_range,
+        } => (std::borrow::Cow::Borrowed(url), offset, size, request_range),
+    };
     let opened = crate::fs::open_http_stream(
         &url,
-        usize::try_from(offset)?,
-        usize::try_from(len)?,
-        None,
+        offset,
+        size,
+        request_range,
         reading,
         permit,
         allow_too_slow,
@@ -536,36 +561,24 @@ async fn open_part_spec(
     allow_too_slow: bool,
     state: &Arc<Mutex<PartRunState>>,
 ) -> anyhow::Result<(PartReader, u64, Arc<Mutex<crate::dfs::InsightItem>>)> {
-    match spec {
+    let target = match spec {
         StreamSpec::Sliced(parts) => {
             let (offset, len) = parts[index];
-            open_resolved_part(offset, len, allow_too_slow, state, index).await
+            PartTarget::Resolved { offset, len }
         }
         StreamSpec::Url {
             url,
             offset,
             size,
             request_range,
-        } => {
-            let reading = super::network::Reading::begin();
-            let permit = request().await?;
-            if CURRENT.with(|c| c.stop.is_cancelled()) {
-                return Err(crate::utils::code::Cancelled.into());
-            }
-            state.lock().unwrap().requested[index] = true;
-            let opened = crate::fs::open_http_stream(
-                url,
-                *offset,
-                *size,
-                request_range.as_deref(),
-                reading,
-                permit,
-                allow_too_slow,
-            )
-            .await;
-            record_open_result(opened)
-        }
-    }
+        } => PartTarget::Url {
+            url,
+            offset: *offset,
+            size: *size,
+            request_range: request_range.as_deref(),
+        },
+    };
+    open_part(target, allow_too_slow, state, index).await
 }
 
 fn local_error(error: std::io::Error) -> anyhow::Error {
@@ -596,8 +609,14 @@ async fn prefetch(
             .await
             .map_err(local_error)?;
         let allow_too_slow = used < max_retries;
-        let (mut reader, _, insight) =
-            match open_resolved_part(offset, len, allow_too_slow, &state, index).await {
+        let (mut reader, _, insight) = match open_part(
+            PartTarget::Resolved { offset, len },
+            allow_too_slow,
+            &state,
+            index,
+        )
+        .await
+        {
                 Ok(opened) => opened,
                 Err(err)
                     if try_consume_retry(&state, index, &mut used, max_retries, &err, &stop) =>
