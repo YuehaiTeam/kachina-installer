@@ -21,6 +21,8 @@ pub mod session;
 pub mod thirdparty;
 pub mod utils;
 pub mod verified_write;
+#[cfg(test)]
+pub(crate) mod test_support;
 use cli::arg::{Command, InstallArgs};
 use std::time::Duration;
 

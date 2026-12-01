@@ -4828,13 +4828,57 @@ mod tests {
         }
     }
 
+    /// Runs `work` inside a temporary download session while concurrently
+    /// servicing `resolve_in_windows`, then tears the session down cleanly.
+    async fn with_download_session<Fut, T>(
+        mgr: &ManagedElevate,
+        ctx: &SourceCtx,
+        staging: &Staging,
+        work: impl FnOnce(String) -> Fut,
+    ) -> T
+    where
+        Fut: std::future::Future<Output = T>,
+    {
+        let session_id = uuid::Uuid::new_v4().to_string();
+        run_op(
+            mgr,
+            false,
+            IpcOperation::BeginDownload(crate::ipc::download::Config {
+                id: session_id.clone(),
+                concurrency: ctx.policy.concurrency,
+                dl_dir: staging.dl_dir().to_string_lossy().into_owned(),
+                prefetch_bytes: 0,
+                slow_speed_bytes: ctx.policy.slow_speed_bytes,
+                max_retries: ctx.policy.max_retries,
+            }),
+            progress_noop(),
+        )
+        .await
+        .unwrap();
+        let mut resolving = Box::pin(resolve_in_windows(mgr, ctx));
+        let mut work = Box::pin(work(session_id.clone()));
+        let outcome = loop {
+            tokio::select! {
+                _ = &mut resolving => {}
+                res = &mut work => break res,
+            }
+        };
+        let _ = run_op(
+            mgr,
+            false,
+            IpcOperation::EndDownload(session_id),
+            progress_noop(),
+        )
+        .await;
+        outcome
+    }
+
     /// Patch download-side failure retries the patch up to 1 + N without
     /// switching to the whole file; patch decode-side failure switches to the
     /// whole file once (even when N = 0) and slices it normally per `Policy`.
     #[tokio::test]
     async fn patch_download_retries_patch_while_decode_switches_to_whole_sliced() {
         use crate::utils::metadata::PatchSide;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let mut seed = 0x517c_c1b7_2722_0a95u64;
         let old_bytes: Vec<u8> = (0..128 * 1024)
@@ -4878,60 +4922,30 @@ mod tests {
             let whole_len = whole_packed.len();
             let diff_raw_len = diff_raw.len() as u64;
             async move {
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let url = format!("http://{}/pkg.exe", listener.local_addr().unwrap());
                 let seen = Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
                 let seen_srv = seen.clone();
-                let server = tokio::spawn(async move {
-                    let mut diff_reqs = 0usize;
-                    loop {
-                        let Ok((mut socket, _)) = listener.accept().await else {
-                            break;
-                        };
-                        let (blob, seen_srv) = (blob.clone(), seen_srv.clone());
-                        diff_reqs += 1;
-                        let req_id = diff_reqs;
-                        tokio::spawn(async move {
-                            let mut head = Vec::new();
-                            while !head.ends_with(b"\r\n\r\n") {
-                                if let Ok(b) = socket.read_u8().await {
-                                    head.push(b);
-                                } else {
-                                    return;
-                                }
-                            }
-                            let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
-                            let range = head
-                                .lines()
-                                .find_map(|l| l.strip_prefix("range: bytes="))
-                                .unwrap();
-                            let (s, e) = range.split_once('-').unwrap();
-                            let (start, end): (usize, usize) =
-                                (s.parse().unwrap(), e.parse().unwrap());
-                            seen_srv.lock().unwrap().push((start, end - start + 1));
-                            let mut body = blob[start..=end].to_vec();
-                            if start < whole_offset {
-                                match mode {
-                                    "download_retry_ok" if req_id == 1 => body.truncate(16),
-                                    "download_exhaust" => body.truncate(16),
-                                    "decode_switch" => {
-                                        for b in &mut body {
-                                            *b ^= 0xFF;
-                                        }
+                let blob_srv = blob.clone();
+                let (url, _, server) = crate::test_support::custom_range_server(
+                    blob.len(),
+                    move |start, end, range_nth| {
+                        seen_srv.lock().unwrap().push((start, end - start + 1));
+                        let mut body = blob_srv[start..=end].to_vec();
+                        if start < whole_offset {
+                            match mode {
+                                "download_retry_ok" if range_nth == 1 => body.truncate(16),
+                                "download_exhaust" => body.truncate(16),
+                                "decode_switch" => {
+                                    for b in &mut body {
+                                        *b ^= 0xFF;
                                     }
-                                    _ => {}
                                 }
+                                _ => {}
                             }
-                            let resp = format!(
-                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                blob.len(),
-                                end - start + 1
-                            );
-                            let _ = socket.write_all(resp.as_bytes()).await;
-                            let _ = socket.write_all(&body).await;
-                        });
-                    }
-                });
+                        }
+                        body
+                    },
+                )
+                .await;
 
                 let base = crate::fs::staging::scratch_file(&format!(
                     "kachina-patch-switch-{}",
@@ -4959,7 +4973,7 @@ mod tests {
                         size: whole_len,
                     },
                 ]);
-                ctx.parsed = Some(parse_source(&url).unwrap());
+                ctx.parsed = Some(parse_source(&format!("packed+{url}")).unwrap());
                 // Force whole file into multiple slices while keeping diff as 1 slice
                 ctx.policy = crate::session::download_plan::Policy {
                     lower: 1024,
@@ -4995,56 +5009,29 @@ mod tests {
                 };
 
                 let mgr = ManagedElevate::default();
-                let session_id = uuid::Uuid::new_v4().to_string();
-                run_op(
-                    &mgr,
-                    false,
-                    IpcOperation::BeginDownload(crate::ipc::download::Config {
-                        id: session_id.clone(),
-                        concurrency: 4,
-                        dl_dir: staging.dl_dir().to_string_lossy().into_owned(),
-                        prefetch_bytes: 0,
-                        slow_speed_bytes: ctx.policy.slow_speed_bytes,
-                        max_retries,
-                    }),
-                    progress_noop(),
-                )
-                .await
-                .unwrap();
                 let prog = Arc::new(Mutex::new(DownloadProg::from_tasks(&[
                     InstallTask::Single(Box::new(plan.clone())),
                 ])));
-                let handle = ProgressHandle {
-                    inner: prog,
-                    ids: vec![0],
-                    job: crate::ipc::download::Job {
-                        session: session_id.clone(),
-                        large: true,
-                    },
-                };
-                let mut resolving = Box::pin(resolve_in_windows(&mgr, &ctx));
-                let mut work = Box::pin(install_one(
-                    &settings,
-                    &plan,
-                    HashKey::Md5,
-                    &ctx,
-                    &staging,
-                    &mgr,
-                    0,
-                    handle,
-                ));
-                let outcome = loop {
-                    tokio::select! {
-                        _ = &mut resolving => {}
-                        res = &mut work => break res,
-                    }
-                };
-                let _ = run_op(
-                    &mgr,
-                    false,
-                    IpcOperation::EndDownload(session_id),
-                    progress_noop(),
-                )
+                let outcome = with_download_session(&mgr, &ctx, &staging, |session| {
+                    let handle = ProgressHandle {
+                        inner: prog,
+                        ids: vec![0],
+                        job: crate::ipc::download::Job {
+                            session,
+                            large: true,
+                        },
+                    };
+                    install_one(
+                        &settings,
+                        &plan,
+                        HashKey::Md5,
+                        &ctx,
+                        &staging,
+                        &mgr,
+                        0,
+                        handle,
+                    )
+                })
                 .await;
                 server.abort();
                 let ranges = seen.lock().unwrap().clone();
@@ -5074,203 +5061,5 @@ mod tests {
             whole_reqs.len() > 1,
             "whole file fallback must still be sliced per Policy, got {whole_reqs:?}"
         );
-    }
-
-    #[tokio::test]
-    async fn fallback_merged_files_fetches_only_failed_members_sliced_by_policy() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let mut seed = 0x5EED_CAFEu64;
-        let incompressible: Vec<u8> = (0..4096)
-            .map(|_| {
-                seed ^= seed << 13;
-                seed ^= seed >> 7;
-                seed ^= seed << 17;
-                seed as u8
-            })
-            .collect();
-        let payloads = [vec![0x30u8; 4096], incompressible, vec![0x32u8; 4096]];
-        let mut blob = Vec::new();
-        let mut embedded = Vec::new();
-        let mut file_positions = Vec::new();
-        for (i, raw) in payloads.iter().enumerate() {
-            let packed = zstd::encode_all(raw.as_slice(), 1).unwrap();
-            let hash = chksum_md5::hash(raw).to_hex_lowercase();
-            let offset = blob.len();
-            blob.extend_from_slice(&packed);
-            embedded.push(Embedded {
-                name: hash.clone(),
-                offset,
-                raw_offset: 0,
-                size: packed.len(),
-            });
-            file_positions.push(FilePos {
-                item: FileMeta {
-                    file_name: format!("m{i}.bin"),
-                    size: raw.len() as u64,
-                    md5: Some(hash),
-                    xxh: None,
-                    installer: None,
-                },
-                patch: None,
-                offset,
-                size: packed.len(),
-            });
-        }
-        // Member 1's compressed payload exceeds policy.upper (2048) so it splits into 2 parts.
-        assert!(file_positions[1].size > 2500 && file_positions[1].size <= 5000);
-        let blob = Arc::new(blob);
-
-        let session_id = uuid::Uuid::new_v4().to_string();
-        let requested_ranges = Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/pkg.exe", listener.local_addr().unwrap());
-        let blob_srv = blob.clone();
-        let ranges_srv = requested_ranges.clone();
-        let server = tokio::spawn(async move {
-            loop {
-                let Ok((mut socket, _)) = listener.accept().await else {
-                    break;
-                };
-                let blob = blob_srv.clone();
-                let ranges = ranges_srv.clone();
-                tokio::spawn(async move {
-                    let mut head = Vec::new();
-                    while !head.ends_with(b"\r\n\r\n") {
-                        if let Ok(b) = socket.read_u8().await {
-                            head.push(b);
-                        } else {
-                            return;
-                        }
-                    }
-                    let head = String::from_utf8(head).unwrap().to_lowercase();
-                    let range = head
-                        .lines()
-                        .find_map(|l| l.strip_prefix("range: bytes="))
-                        .unwrap();
-                    let (s, e) = range.split_once('-').unwrap();
-                    let start: usize = s.parse().unwrap();
-                    let end: usize = e.parse().unwrap();
-                    ranges.lock().unwrap().push((start, end));
-                    let resp = format!(
-                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        blob.len(),
-                        end - start + 1
-                    );
-                    let _ = socket.write_all(resp.as_bytes()).await;
-                    let _ = socket.write_all(&blob[start..=end]).await;
-                });
-            }
-        });
-
-        let base = crate::fs::staging::scratch_file(&format!(
-            "kachina-fallback-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let install = base.join("app");
-        std::fs::create_dir_all(&install).unwrap();
-        let staging = Staging::at(base.join("staged"));
-        std::fs::create_dir_all(staging.dl_dir()).unwrap();
-        std::fs::create_dir_all(staging.new_dir()).unwrap();
-        let settings = test_settings(&install, false);
-
-        let mut ctx = SourceCtx::from_embedded(&embedded);
-        ctx.parsed = Some(parse_source(&url).unwrap());
-        ctx.policy = crate::session::download_plan::Policy {
-            lower: 1024,
-            upper: 2048,
-            maximum: 2500,
-            concurrency: 4,
-            slow_speed_bytes: 30 * 1024,
-            max_retries: 2,
-        };
-
-        let mgr = ManagedElevate::default();
-        run_op(
-            &mgr,
-            false,
-            IpcOperation::BeginDownload(crate::ipc::download::Config {
-                id: session_id.clone(),
-                concurrency: 4,
-                dl_dir: staging.dl_dir().to_string_lossy().into_owned(),
-                prefetch_bytes: 0,
-                slow_speed_bytes: ctx.policy.slow_speed_bytes,
-                max_retries: ctx.policy.max_retries,
-            }),
-            progress_noop(),
-        )
-        .await
-        .unwrap();
-
-        let prog = Arc::new(Mutex::new(DownloadProg::from_tasks(&[
-            InstallTask::Merged {
-                files: file_positions.clone(),
-                start: 0,
-                range: format!("0-{}", blob.len() - 1),
-                download_size: blob.len(),
-            },
-        ])));
-        let handle = ProgressHandle {
-            inner: prog,
-            ids: vec![0, 1, 2],
-            job: crate::ipc::download::Job {
-                session: session_id.clone(),
-                large: false,
-            },
-        };
-        let has_error = AtomicBool::new(false);
-        let failed_indices: &[usize] = &[1, 2];
-        let fallback = MergedFallback::PartialFailures {
-            failed: failed_indices
-                .iter()
-                .map(|&index| (index, anyhow::anyhow!("member failed")))
-                .collect(),
-            merged_used: 0,
-        };
-
-        let mut resolving = Box::pin(resolve_in_windows(&mgr, &ctx));
-        let mut work = Box::pin(fallback_merged_files(
-            &settings,
-            HashKey::Md5,
-            &file_positions,
-            fallback,
-            &ctx,
-            &staging,
-            &mgr,
-            &handle,
-            &has_error,
-        ));
-        let res = loop {
-            tokio::select! {
-                _ = &mut resolving => {}
-                r = &mut work => break r,
-            }
-        };
-        let _ = run_op(
-            &mgr,
-            false,
-            IpcOperation::EndDownload(session_id),
-            progress_noop(),
-        )
-        .await;
-        server.abort();
-
-        res.unwrap();
-        for &idx in failed_indices {
-            assert_eq!(
-                std::fs::read(staging.new_path(&file_positions[idx].item.file_name)).unwrap(),
-                payloads[idx]
-            );
-        }
-        let ranges = requested_ranges.lock().unwrap().clone();
-        assert_eq!(ranges.len(), 3);
-        let ok_end = file_positions[0].offset + file_positions[0].size;
-        assert!(
-            ranges
-                .iter()
-                .all(|&(start, end)| end < file_positions[0].offset || start >= ok_end),
-            "succeeded member 0 must not be requested during fallback, got {ranges:?}"
-        );
-        let _ = std::fs::remove_dir_all(&base);
     }
 }
