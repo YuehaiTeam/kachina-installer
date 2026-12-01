@@ -219,6 +219,9 @@ function createServer(options = {}) {
         res.set('Dfs-Preferred-Part-Upper-Bytes', String(options.partBytes));
         res.set('Dfs-Preferred-Part-Lower-Bytes', String(options.partBytes));
       }
+      if (options.maxRetries !== undefined) {
+        res.set('Dfs-Max-Retries', String(options.maxRetries));
+      }
       return res.json({
         resource_version: version,
         name: resource,
