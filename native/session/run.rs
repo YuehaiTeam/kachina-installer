@@ -4695,7 +4695,6 @@ mod tests {
                         continue;
                     };
                     most_parts = most_parts.max(parts.len());
-                    // Switching from patch to whole slices large files per Policy.
                     if selection == SourceSelection::WholeOnline && plan.item.size >= 2 * MIB as u64
                     {
                         assert!(
@@ -5056,19 +5055,16 @@ mod tests {
             }
         };
 
-        // 1) Patch download-side error retries the patch itself, never touching whole file
         let (ok, staged_ok, ranges) = run_case("download_retry_ok", 1).await;
         assert!(ok && staged_ok);
         assert_eq!(ranges.len(), 2, "expected 2 patch requests, got {ranges:?}");
         assert!(ranges.iter().all(|&(start, _)| start < whole_offset));
 
-        // 2) Patch download-side error past 1 + N (N=0) fails WITHOUT switching to whole file
         let (ok, _, ranges) = run_case("download_exhaust", 0).await;
         assert!(!ok);
         assert_eq!(ranges.len(), 1, "expected 1 patch request, got {ranges:?}");
         assert!(ranges[0].0 < whole_offset);
 
-        // 3) Patch decode-side error switches to whole file even with N = 0, and slices per Policy
         let (ok, staged_ok, ranges) = run_case("decode_switch", 0).await;
         assert!(ok && staged_ok);
         let patch_reqs: Vec<_> = ranges.iter().filter(|&&(s, _)| s < whole_offset).collect();

@@ -974,7 +974,6 @@ mod tests {
         let bom_zh_css = "\u{FEFF}/* 中文注释 */\nbody { color: red; }".as_bytes();
         assert_eq!(identify_and_install_theme(bom_zh_css), Theme::Css);
 
-        // Non-UTF-8 binary image payloads (e.g. PNG) map to the image slot.
         let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff";
         assert_eq!(identify_and_install_theme(png), Theme::Image);
     }

@@ -31,9 +31,9 @@ pub struct Policy {
     pub upper: u64,
     pub maximum: u64,
     pub concurrency: usize,
-    /// 常规慢流掐断下限（B/s）；`0` 表示关闭全部 `TOO_SLOW` 掐断。
+    /// 常规慢流掐断下限（B/s）；`0` 表示关闭全部 `NET_TOO_SLOW` 掐断。
     pub slow_speed_bytes: u64,
-    /// 分片级重试预算 N（每个字节最多请求 1 + N 次）。
+    /// 分片级重试预算 N（单片最多尝试 1 + N 次，来源切换不计入）。
     pub max_retries: u8,
 }
 
@@ -513,7 +513,6 @@ mod tests {
             )
         );
 
-        // dfs-slow-speed-bytes: 0 disables all TOO_SLOW; non-zero clamps to 10 KiB..=100 KiB
         assert_eq!(
             Policy::from_hints(None, None, None, None, Some(0), None).slow_speed_bytes,
             0
@@ -535,7 +534,6 @@ mod tests {
             MAX_SLOW_SPEED_BYTES
         );
 
-        // dfs-max-retries: clamps to 0..=4
         assert_eq!(
             Policy::from_hints(None, None, None, None, None, Some(0)).max_retries,
             0
