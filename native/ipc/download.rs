@@ -421,11 +421,9 @@ impl StreamSpec {
 struct PartRunState {
     used: Vec<u8>,
     requested: Vec<bool>,
-    download_failed: bool,
 }
 
 pub(super) struct PartAttemptOutcome {
-    pub download_failed: bool,
     pub requested: Vec<bool>,
     pub used: Vec<u8>,
 }
@@ -447,18 +445,14 @@ impl PartAttemptHandle {
             .await
             .map_err(anyhow::Error::from)
             .and_then(|r| r);
-        let (download_failed, requested, used) = {
+        let (requested, used) = {
             let g = self.state.lock().unwrap();
-            (g.download_failed, g.requested.clone(), g.used.clone())
+            (g.requested.clone(), g.used.clone())
         };
         if success {
             worker_res?;
         }
-        Ok(PartAttemptOutcome {
-            download_failed,
-            requested,
-            used,
-        })
+        Ok(PartAttemptOutcome { requested, used })
     }
 }
 
@@ -467,6 +461,45 @@ fn is_cancelled_err(err: &anyhow::Error) -> bool {
         crate::utils::code::extract(err),
         crate::utils::code::Extracted::Cancelled
     )
+}
+
+fn try_consume_retry(
+    state: &Arc<Mutex<PartRunState>>,
+    index: usize,
+    used: &mut u8,
+    max_retries: u8,
+    err: &anyhow::Error,
+    stop: &CancellationToken,
+) -> bool {
+    if *used < max_retries && !is_cancelled_err(err) && !stop.is_cancelled() {
+        *used += 1;
+        state.lock().unwrap().used[index] = *used;
+        true
+    } else {
+        false
+    }
+}
+
+fn record_open_result(
+    opened: crate::utils::error::TAResult<(PartReader, u64, Arc<Mutex<crate::dfs::InsightItem>>)>,
+) -> anyhow::Result<(PartReader, u64, Arc<Mutex<crate::dfs::InsightItem>>)> {
+    match opened {
+        Ok((reader, length, insight)) => {
+            CURRENT.with(|ctx| ctx.insights.lock().unwrap().push(insight.clone()));
+            Ok((reader, length, insight))
+        }
+        Err(err) => {
+            if let Some(insight) = err.insight {
+                CURRENT.with(|ctx| {
+                    ctx.insights
+                        .lock()
+                        .unwrap()
+                        .push(Arc::new(Mutex::new(insight)))
+                });
+            }
+            Err(err.error)
+        }
+    }
 }
 
 /// Opens one part (either a resolved range or a direct URL) and records its
@@ -503,23 +536,7 @@ async fn open_part_spec(
             .await
         }
     };
-    match opened {
-        Ok((reader, length, insight)) => {
-            CURRENT.with(|ctx| ctx.insights.lock().unwrap().push(insight.clone()));
-            Ok((reader, length, insight))
-        }
-        Err(err) => {
-            if let Some(insight) = err.insight {
-                CURRENT.with(|ctx| {
-                    ctx.insights
-                        .lock()
-                        .unwrap()
-                        .push(Arc::new(Mutex::new(insight)))
-                });
-            }
-            Err(err.error)
-        }
-    }
+    record_open_result(opened)
 }
 
 fn local_error(error: std::io::Error) -> anyhow::Error {
@@ -529,13 +546,15 @@ fn local_error(error: std::io::Error) -> anyhow::Error {
 }
 
 async fn prefetch(
-    spec: StreamSpec,
+    offset: u64,
+    len: u64,
     space: OwnedSemaphorePermit,
     state: Arc<Mutex<PartRunState>>,
     index: usize,
 ) -> anyhow::Result<PartFile> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let (dir, max_retries) = CURRENT.with(|c| (c.session.dl_dir.clone(), c.session.max_retries));
+    let (dir, max_retries, stop) =
+        CURRENT.with(|c| (c.session.dl_dir.clone(), c.session.max_retries, c.stop.clone()));
     let mut used = state.lock().unwrap().used[index];
     if used > max_retries {
         anyhow::bail!("part retry budget already exhausted");
@@ -543,23 +562,22 @@ async fn prefetch(
     let temp = super::install_file::TemporaryFile(
         std::path::Path::new(&dir).join(format!("{}.part", uuid::Uuid::new_v4())),
     );
+    let offset = usize::try_from(offset)?;
+    let len = usize::try_from(len)?;
     loop {
         let mut file = tokio::fs::File::create(temp.path())
             .await
             .map_err(local_error)?;
         let allow_too_slow = used < max_retries;
-        let (mut reader, _, insight) = match open_part_spec(&spec, index, allow_too_slow).await {
+        let opened = record_open_result(
+            crate::fs::create_resolved_stream(offset, len, None, allow_too_slow).await,
+        );
+        let (mut reader, _, insight) = match opened {
             Ok(opened) => {
                 state.lock().unwrap().requested[index] = true;
                 opened
             }
-            Err(err)
-                if used < max_retries
-                    && !is_cancelled_err(&err)
-                    && !CURRENT.with(|c| c.stop.is_cancelled()) =>
-            {
-                used += 1;
-                state.lock().unwrap().used[index] = used;
+            Err(err) if try_consume_retry(&state, index, &mut used, max_retries, &err, &stop) => {
                 tracing::debug!("prefetch part {index} open retry {used}/{max_retries}: {err:#}");
                 continue;
             }
@@ -583,13 +601,7 @@ async fn prefetch(
                     insight,
                 });
             }
-            Err(err)
-                if used < max_retries
-                    && !is_cancelled_err(&err)
-                    && !CURRENT.with(|c| c.stop.is_cancelled()) =>
-            {
-                used += 1;
-                state.lock().unwrap().used[index] = used;
+            Err(err) if try_consume_retry(&state, index, &mut used, max_retries, &err, &stop) => {
                 tracing::debug!("prefetch part {index} read retry {used}/{max_retries}: {err:#}");
             }
             Err(err) => return Err(err),
@@ -610,7 +622,6 @@ pub(super) fn stream_parts(
     let state = Arc::new(Mutex::new(PartRunState {
         used: initial_used,
         requested: vec![false; part_count],
-        download_failed: false,
     }));
     let unbounded = Arc::new(AtomicBool::new(false));
     let ctx = CURRENT.with(Clone::clone);
@@ -650,7 +661,7 @@ pub(super) fn stream_parts(
                         if pending.contains_key(&ahead) {
                             continue;
                         }
-                        let (_, len) = parts[ahead];
+                        let (offset, len) = parts[ahead];
                         if let Ok(space) = ctx
                             .session
                             .disk
@@ -658,12 +669,12 @@ pub(super) fn stream_parts(
                             .try_acquire_many_owned(len.try_into()?)
                         {
                             let waiting = queued[ahead].take();
-                            let (ahead_spec, ahead_state) = (spec.clone(), state.clone());
+                            let ahead_state = state.clone();
                             pending.insert(
                                 ahead,
                                 spawn(async move {
                                     let result =
-                                        prefetch(ahead_spec, space, ahead_state, ahead).await;
+                                        prefetch(offset, len, space, ahead_state, ahead).await;
                                     drop(waiting);
                                     result
                                 }),
@@ -728,12 +739,15 @@ pub(super) fn stream_parts(
                                 opened
                             }
                             Err(err)
-                                if used < max_retries
-                                    && !is_cancelled_err(&err)
-                                    && !ctx.stop.is_cancelled() =>
+                                if try_consume_retry(
+                                    &state,
+                                    index,
+                                    &mut used,
+                                    max_retries,
+                                    &err,
+                                    &ctx.stop,
+                                ) =>
                             {
-                                used += 1;
-                                state.lock().unwrap().used[index] = used;
                                 tracing::debug!(
                                     "part {index} open retry {used}/{max_retries}: {err:#}"
                                 );
@@ -773,9 +787,14 @@ pub(super) fn stream_parts(
                                             url: String::new(),
                                         },
                                     );
-                                    if used < max_retries && !ctx.stop.is_cancelled() {
-                                        used += 1;
-                                        state.lock().unwrap().used[index] = used;
+                                    if try_consume_retry(
+                                        &state,
+                                        index,
+                                        &mut used,
+                                        max_retries,
+                                        &err,
+                                        &ctx.stop,
+                                    ) {
                                         continue 'part;
                                     }
                                     return Err(err);
@@ -811,12 +830,14 @@ pub(super) fn stream_parts(
                                 drop(reader);
                                 buffer.clear();
                                 let err = anyhow::Error::from(err);
-                                if used < max_retries
-                                    && !is_cancelled_err(&err)
-                                    && !ctx.stop.is_cancelled()
-                                {
-                                    used += 1;
-                                    state.lock().unwrap().used[index] = used;
+                                if try_consume_retry(
+                                    &state,
+                                    index,
+                                    &mut used,
+                                    max_retries,
+                                    &err,
+                                    &ctx.stop,
+                                ) {
                                     tracing::debug!(
                                         "part {index} read retry {used}/{max_retries} (skip {received}): {err:#}"
                                     );
@@ -842,9 +863,6 @@ pub(super) fn stream_parts(
         match result {
             Ok(()) => Ok(()),
             Err(err) => {
-                if !is_cancelled_err(&err) {
-                    state.lock().unwrap().download_failed = true;
-                }
                 let error = SharedError(Arc::new(err));
                 let _ = tx.send(Err(std::io::Error::other(error.clone()))).await;
                 Err(error.into())

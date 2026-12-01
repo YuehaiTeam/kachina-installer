@@ -15,10 +15,7 @@ use crate::verified_write::{
 };
 use crate::{
     dfs::{apply_insight_error, InsightItem},
-    fs::{
-        create_http_stream, create_resolved_stream, create_staged_file_blocking,
-        ClassifiedNetworkError,
-    },
+    fs::{create_resolved_stream, create_staged_file_blocking, ClassifiedNetworkError},
     ipc::{progress_notify, IpcError, Progress, ProgressNotify},
     utils::{error::TAResult, net_failure::NetFailure},
 };
@@ -43,7 +40,6 @@ fn default_as_false() -> bool {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct InstallResult {
     pub bytes_transferred: usize,
-    pub insight: Option<InsightItem>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -208,12 +204,6 @@ impl Drop for TemporaryFile {
 
 type InsightHandle = Option<Arc<Mutex<InsightItem>>>;
 type SyncInput = Box<dyn Read + Send>;
-
-fn snapshot_insight(handle: &InsightHandle) -> Option<InsightItem> {
-    handle
-        .as_ref()
-        .and_then(|h| h.lock().ok().map(|insight| insight.clone()))
-}
 
 fn fail_with_insight(
     err: anyhow::Error,
@@ -438,32 +428,19 @@ impl RawSource {
     }
 }
 
-/// Insights a failure of one input is recorded on: the request's, or, for a
-/// streamed source, its per-request delivered intervals.
-struct SourceInsight {
-    request: InsightHandle,
-    parts: Option<SlicedParts>,
-}
-
 /// Per-request delivered byte intervals of a streamed source.
 struct SlicedParts {
     insights: super::download::PartInsights,
 }
 
-impl SourceInsight {
-    fn none() -> Self {
-        Self {
-            request: None,
-            parts: None,
-        }
+fn fail_parts(
+    err: anyhow::Error,
+    parts: &Option<SlicedParts>,
+) -> crate::utils::error::TACommandError {
+    if let Some(parts) = parts {
+        parts.blame(&err);
     }
-
-    fn fail(&self, err: anyhow::Error) -> crate::utils::error::TACommandError {
-        if let Some(parts) = &self.parts {
-            parts.blame(&err);
-        }
-        fail_with_insight(err, &self.request)
-    }
+    crate::utils::error::TACommandError::new(err)
 }
 
 impl SlicedParts {
@@ -502,10 +479,9 @@ async fn open_source_with_budget(
     used: Vec<u8>,
 ) -> TAResult<(
     RawSource,
-    SourceInsight,
+    Option<SlicedParts>,
     Option<super::download::PartAttemptHandle>,
 )> {
-    let in_session = super::download::CURRENT.try_with(|_| ()).is_ok();
     match source {
         InstallFileSource::Sliced { parts, .. } => {
             let (reader, insights, handle) = super::download::stream_parts(
@@ -514,10 +490,7 @@ async fn open_source_with_budget(
             );
             Ok((
                 RawSource::stream(reader),
-                SourceInsight {
-                    request: None,
-                    parts: Some(SlicedParts { insights }),
-                },
+                Some(SlicedParts { insights }),
                 Some(handle),
             ))
         }
@@ -528,45 +501,26 @@ async fn open_source_with_budget(
             request_range,
             ..
         } => {
-            if in_session {
-                let (reader, insights, handle) = super::download::stream_parts(
-                    super::download::StreamSpec::Url {
-                        url: url.clone(),
-                        offset: *offset,
-                        size: *size,
-                        request_range: request_range.clone(),
-                    },
-                    used,
-                );
-                let unbounded = (*size == 0).then(|| UnboundedFlag {
-                    url: crate::utils::url::sanitize_url_for_logging(url),
-                    active: handle.unbounded.clone(),
-                });
-                return Ok((
-                    RawSource::Stream {
-                        stream: reader,
-                        unbounded,
-                    },
-                    SourceInsight {
-                        request: None,
-                        parts: Some(SlicedParts { insights }),
-                    },
-                    Some(handle),
-                ));
-            }
-            let (stream, length, insight) =
-                create_http_stream(url, *offset, *size, request_range.as_deref()).await?;
-            let unbounded = (*size == 0 && length == 0).then(|| UnboundedFlag {
+            let (reader, insights, handle) = super::download::stream_parts(
+                super::download::StreamSpec::Url {
+                    url: url.clone(),
+                    offset: *offset,
+                    size: *size,
+                    request_range: request_range.clone(),
+                },
+                used,
+            );
+            let unbounded = (*size == 0).then(|| UnboundedFlag {
                 url: crate::utils::url::sanitize_url_for_logging(url),
-                active: Arc::new(AtomicBool::new(true)),
+                active: handle.unbounded.clone(),
             });
             Ok((
-                RawSource::Stream { stream, unbounded },
-                SourceInsight {
-                    request: Some(insight),
-                    parts: None,
+                RawSource::Stream {
+                    stream: reader,
+                    unbounded,
                 },
-                None,
+                Some(SlicedParts { insights }),
+                Some(handle),
             ))
         }
         InstallFileSource::Local { offset, size, .. } => {
@@ -575,7 +529,7 @@ async fn open_source_with_budget(
                 .as_slice()
                 .get(*offset..offset + size)
                 .context("MMAP_ERR")?;
-            Ok((RawSource::Bytes(bytes), SourceInsight::none(), None))
+            Ok((RawSource::Bytes(bytes), None, None))
         }
     }
 }
@@ -624,17 +578,17 @@ async fn open_input_with_budget(
     used: Vec<u8>,
 ) -> TAResult<(
     SyncInput,
-    SourceInsight,
+    Option<SlicedParts>,
     Option<super::download::PartAttemptHandle>,
 )> {
-    let (raw, insight, attempt) = open_source_with_budget(source, used).await?;
+    let (raw, parts, attempt) = open_source_with_budget(source, used).await?;
     match sync_input(raw, !source.skips_decompress()) {
-        Ok(input) => Ok((input, insight, attempt)),
+        Ok(input) => Ok((input, parts, attempt)),
         Err(e) => {
             if let Some(attempt) = attempt {
                 let _ = attempt.finish(false).await;
             }
-            Err(insight.fail(e).with_decode_failure(true))
+            Err(fail_parts(e.attach(HASH_MISMATCH), &parts))
         }
     }
 }
@@ -736,16 +690,24 @@ fn write_patched(
             } else {
                 // the readers' own errors come back as they were raised, so a
                 // network cancel or reset, or an undecodable diff, is still
-                // recognised; only plain local I/O errors get a local error code
+                // recognised; plain local I/O errors get a local error code,
+                // and hpatch algorithm failures get HASH_MISMATCH
                 let is_carrier = e.kind() == std::io::ErrorKind::Other
                     && e.raw_os_error().is_none()
                     && e.get_ref().is_some();
-                let local_code = (!is_carrier && crate::utils::net_failure::find(&e).is_none())
-                    .then(|| code_for_local_io(&e));
+                let is_shared = e
+                    .get_ref()
+                    .is_some_and(|p| p.is::<super::download::SharedError>());
+                let has_net = crate::utils::net_failure::find(&e).is_some();
+                let local_code = (!is_carrier && !has_net).then(|| code_for_local_io(&e));
+                let is_hpatch_failure = is_carrier && !is_shared && !has_net;
                 let err = source_failure(e).context("PATCH_FAILED_ERR");
-                match local_code {
-                    Some(code) => err.attach(code),
-                    None => err,
+                if let Some(code) = local_code {
+                    err.attach(code)
+                } else if is_hpatch_failure {
+                    err.attach(HASH_MISMATCH)
+                } else {
+                    err
                 }
             }
         })?;
@@ -779,17 +741,11 @@ fn work_total(args: &InstallFileArgs) -> u64 {
 }
 
 fn is_fatal_local_or_cancel(err: &anyhow::Error) -> bool {
-    match extract(err) {
-        Extracted::Cancelled => true,
-        Extracted::Coded(c) => matches!(
-            c.code,
-            crate::utils::code::DISK_FULL
-                | crate::utils::code::FILE_IN_USE
-                | crate::utils::code::FILE_IO_FAILED
-                | crate::utils::code::PERMISSION_DENIED
-        ),
-        Extracted::Uncoded { .. } => false,
-    }
+    matches!(extract(err), Extracted::Cancelled) || crate::utils::code::is_fatal_local(err)
+}
+
+fn is_hash_mismatch(err: &anyhow::Error) -> bool {
+    matches!(extract(err), Extracted::Coded(c) if c.code == HASH_MISMATCH)
 }
 
 pub async fn ipc_install_file(
@@ -798,7 +754,7 @@ pub async fn ipc_install_file(
 ) -> TAResult<InstallResult> {
     let target = PathBuf::from(&args.target);
     let reporter = Reporter::new(work_total(&args), notify);
-    let (bytes_transferred, insight) = match args.mode.clone() {
+    let bytes_transferred = match args.mode.clone() {
         InstallFileMode::Direct(source) => {
             let max_retries = super::download::CURRENT
                 .try_with(|c| c.session.max_retries)
@@ -816,7 +772,7 @@ pub async fn ipc_install_file(
                 } else {
                     reporter.reset();
                 }
-                let (mut input, insight, attempt) =
+                let (mut input, parts, attempt) =
                     open_input_with_budget(&source, part_used.clone()).await?;
                 let (job_args, job_target, job_reporter) =
                     (args.clone(), target.clone(), reporter.clone());
@@ -835,20 +791,20 @@ pub async fn ipc_install_file(
                         if let Some(attempt) = attempt {
                             attempt.finish(true).await?;
                         }
-                        break (written, insight);
+                        break written;
                     }
                     Err(err) => {
                         let outcome = match attempt {
                             Some(attempt) => Some(attempt.finish(false).await?),
                             None => None,
                         };
-                        let ta_err = insight.fail(err);
+                        let ta_err = fail_parts(err, &parts);
                         if is_fatal_local_or_cancel(&ta_err.error) {
                             return Err(ta_err);
                         }
                         if let Some(outcome) = outcome {
-                            if outcome.download_failed {
-                                return Err(ta_err.with_decode_failure(false));
+                            if !is_hash_mismatch(&ta_err.error) {
+                                return Err(ta_err);
                             }
                             // Decode-side failure: restart whole file from scratch,
                             // deducting 1 only from parts that were already requested.
@@ -872,9 +828,9 @@ pub async fn ipc_install_file(
                                     continue;
                                 }
                             }
-                            return Err(ta_err.with_decode_failure(true));
+                            return Err(ta_err);
                         }
-                        return Err(ta_err.with_decode_failure(true));
+                        return Err(ta_err);
                     }
                 }
             }
@@ -882,7 +838,7 @@ pub async fn ipc_install_file(
         InstallFileMode::Patch { source, diff_size } => {
             reporter.segment();
             let part_count = source.part_count();
-            let (diff, insight, attempt) =
+            let (diff, parts, attempt) =
                 open_input_with_budget(&source, vec![args.initial_used; part_count]).await?;
             let (job_args, job_target, job_reporter) =
                 (args.clone(), target.clone(), reporter.clone());
@@ -905,17 +861,13 @@ pub async fn ipc_install_file(
                     if let Some(attempt) = attempt {
                         attempt.finish(true).await?;
                     }
-                    (diff_size, insight)
+                    diff_size
                 }
                 Err(err) => {
-                    let download_failed = match attempt {
-                        Some(attempt) => attempt.finish(false).await?.download_failed,
-                        None => false,
-                    };
-                    let ta_err = insight.fail(err);
-                    let decode_failure =
-                        !download_failed && !is_fatal_local_or_cancel(&ta_err.error);
-                    return Err(ta_err.with_decode_failure(decode_failure));
+                    if let Some(attempt) = attempt {
+                        attempt.finish(false).await?;
+                    }
+                    return Err(fail_parts(err, &parts));
                 }
             }
         }
@@ -932,7 +884,7 @@ pub async fn ipc_install_file(
             base.push(".hybrid-base");
             let base = TemporaryFile(PathBuf::from(base));
             let base_parts = source.part_count();
-            let (mut base_input, base_insight, base_attempt) =
+            let (mut base_input, base_parts_insight, base_attempt) =
                 open_input_with_budget(&source, vec![0; base_parts]).await?;
             let (base_path, job_reporter) = (base.path().to_path_buf(), reporter.clone());
             let base_res = run_blocking(&target, move |cancelled| {
@@ -975,21 +927,17 @@ pub async fn ipc_install_file(
                     pair
                 }
                 Err(err) => {
-                    let download_failed = match base_attempt {
-                        Some(attempt) => attempt.finish(false).await?.download_failed,
-                        None => false,
-                    };
-                    let ta_err = base_insight.fail(err);
-                    let decode_failure =
-                        !download_failed && !is_fatal_local_or_cancel(&ta_err.error);
-                    return Err(ta_err.with_decode_failure(decode_failure));
+                    if let Some(attempt) = base_attempt {
+                        attempt.finish(false).await?;
+                    }
+                    return Err(fail_parts(err, &base_parts_insight));
                 }
             };
 
             // the diff request starts only once the base is ready
             reporter.segment();
             let diff_parts = diff.part_count();
-            let (diff, insight, diff_attempt) =
+            let (diff, parts, diff_attempt) =
                 open_input_with_budget(&diff, vec![args.initial_used; diff_parts]).await?;
             let (job_args, job_target, job_reporter) =
                 (args.clone(), target.clone(), reporter.clone());
@@ -1013,27 +961,19 @@ pub async fn ipc_install_file(
                         attempt.finish(true).await?;
                     }
                     drop(base);
-                    (diff_size, insight)
+                    diff_size
                 }
                 Err(err) => {
-                    let download_failed = match diff_attempt {
-                        Some(attempt) => attempt.finish(false).await?.download_failed,
-                        None => false,
-                    };
-                    let ta_err = insight.fail(err);
-                    let decode_failure =
-                        !download_failed && !is_fatal_local_or_cancel(&ta_err.error);
-                    return Err(ta_err.with_decode_failure(decode_failure));
+                    if let Some(attempt) = diff_attempt {
+                        attempt.finish(false).await?;
+                    }
+                    return Err(fail_parts(err, &parts));
                 }
             }
         }
     };
-    let insight = snapshot_insight(&insight.request);
     reporter.finish();
-    Ok(InstallResult {
-        bytes_transferred,
-        insight,
-    })
+    Ok(InstallResult { bytes_transferred })
 }
 
 /// One member of a merged request, written from its slice of the shared
@@ -1157,14 +1097,7 @@ async fn run_multichunk_stream<R: tokio::io::AsyncRead + Unpin>(
     mut reader: R,
     insight: &InsightHandle,
 ) -> TAResult<Vec<Result<usize, IpcError>>> {
-    let download_chunk_error = |err: anyhow::Error| {
-        IpcError::from_ta(&fail_with_insight(err, insight).with_decode_failure(false))
-    };
-    let decode_chunk_error = |err: anyhow::Error| {
-        let ta = fail_with_insight(err, insight);
-        let decode = !is_fatal_local_or_cancel(&ta.error);
-        IpcError::from_ta(&ta.with_decode_failure(decode))
-    };
+    let chunk_error = |err: anyhow::Error| IpcError::from_ta(&fail_with_insight(err, insight));
 
     #[allow(clippy::result_large_err)] // IpcError carries InsightItem across the pipe
     let mut results: Vec<Option<Result<usize, IpcError>>> = vec![None; chunks.len()];
@@ -1173,7 +1106,7 @@ async fn run_multichunk_stream<R: tokio::io::AsyncRead + Unpin>(
     let joined = |job: Result<Result<usize>, tokio::task::JoinError>| {
         job.context("INSTALL_THREAD_ERR")
             .and_then(|r| r)
-            .map_err(decode_chunk_error)
+            .map_err(chunk_error)
     };
     let mut position = 0usize;
     for (index, (chunk, reporter)) in chunks.iter().zip(reporters).enumerate() {
@@ -1199,12 +1132,12 @@ async fn run_multichunk_stream<R: tokio::io::AsyncRead + Unpin>(
             Ok(buffer) => buffer,
             Err(err) => {
                 if index == 0 {
-                    return Err(fail_with_insight(err, insight).with_decode_failure(false));
+                    return Err(fail_with_insight(err, insight));
                 }
                 for (orig_index, job) in writing.drain(..) {
                     results[orig_index] = Some(joined(job.await));
                 }
-                let error = download_chunk_error(err);
+                let error = chunk_error(err);
                 for rest in &chunks[index..] {
                     results[rest.orig_index] = Some(Err(error.clone()));
                 }
@@ -1702,6 +1635,23 @@ mod tests {
         });
         let dir = temp_dir();
         let target = dir.join("out.bin");
+        let id = uuid::Uuid::new_v4().to_string();
+        super::super::download::begin(super::super::download::Config {
+            id: id.clone(),
+            concurrency: 2,
+            dl_dir: dir.to_string_lossy().into_owned(),
+            prefetch_bytes: 0,
+            slow_speed_bytes: crate::session::download_plan::DEFAULT_SLOW_SPEED_BYTES,
+            max_retries: 0,
+        });
+        let ctx = super::super::download::context(
+            &super::super::download::Job {
+                session: id.clone(),
+                large: false,
+            },
+            true,
+        )
+        .unwrap();
         let args = InstallFileArgs {
             mode: InstallFileMode::Direct(InstallFileSource::Url {
                 url,
@@ -1712,18 +1662,18 @@ mod tests {
             }),
             ..args_for(&target, &data)
         };
-        let err = ipc_install_file(args, crate::ipc::progress_noop())
+        let err = super::super::download::CURRENT
+            .scope(ctx.clone(), ipc_install_file(args, crate::ipc::progress_noop()))
             .await
             .unwrap_err();
+        super::super::download::finish(&ctx);
+        super::super::download::end(&id);
         server.await.unwrap();
         assert_eq!(
             find(err.error.as_ref()).map(|f| f.tag),
             Some("NET_SHORT_BODY".into())
         );
-        assert_eq!(
-            err.insight.and_then(|i| i.error).as_deref(),
-            Some("NET_SHORT_BODY")
-        );
+        assert!(!is_hash_mismatch(&err.error));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

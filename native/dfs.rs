@@ -199,8 +199,7 @@ pub enum Dfs2SessionStatus {
 pub struct Dfs2DeleteRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub insights: Option<Dfs2SessionInsights>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub status: Option<Dfs2SessionStatus>,
+    pub status: Dfs2SessionStatus,
 }
 
 // DFS2 API commands
@@ -322,7 +321,7 @@ pub const END_SESSION_TIMEOUT: Duration = Duration::from_secs(10);
 pub async fn end_dfs2_session(
     session_api_url: String,
     insights: Option<Dfs2SessionInsights>,
-    status: Option<Dfs2SessionStatus>,
+    status: Dfs2SessionStatus,
 ) -> anyhow::Result<()> {
     let request_body = Dfs2DeleteRequest { insights, status };
 
@@ -626,13 +625,6 @@ mod tests {
 
     #[test]
     fn delete_request_serializes_three_state_status_and_omits_none() {
-        let none = serde_json::to_value(Dfs2DeleteRequest {
-            insights: None,
-            status: None,
-        })
-        .unwrap();
-        assert_eq!(none, serde_json::json!({}));
-
         for (status, expected) in [
             (Dfs2SessionStatus::Completed, "completed"),
             (Dfs2SessionStatus::Failed, "failed"),
@@ -640,7 +632,7 @@ mod tests {
         ] {
             let v = serde_json::to_value(Dfs2DeleteRequest {
                 insights: None,
-                status: Some(status),
+                status,
             })
             .unwrap();
             assert_eq!(v, serde_json::json!({ "status": expected }));

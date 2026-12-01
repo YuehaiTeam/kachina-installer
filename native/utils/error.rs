@@ -5,38 +5,6 @@
 use crate::dfs::InsightItem;
 use std::sync::{Arc, Mutex};
 
-// Just extending the `anyhow::Error`
-/// Marker hung on an error chain when a failure happened on the decode / patch /
-/// verify side (as opposed to the network download side).
-#[derive(Debug)]
-pub struct DecodeFailure {
-    source: anyhow::Error,
-}
-
-impl std::fmt::Display for DecodeFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("decode failure")
-    }
-}
-
-impl std::error::Error for DecodeFailure {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.source.as_ref())
-    }
-}
-
-pub fn tag_decode_failure(err: anyhow::Error) -> anyhow::Error {
-    if is_decode_failure(&err) {
-        err
-    } else {
-        anyhow::Error::new(DecodeFailure { source: err })
-    }
-}
-
-pub fn is_decode_failure(err: &anyhow::Error) -> bool {
-    err.chain().any(|c| c.is::<DecodeFailure>())
-}
-
 #[derive(Debug)]
 pub struct TACommandError {
     pub error: anyhow::Error,
@@ -134,13 +102,6 @@ impl TACommandError {
         };
 
         Self { error, insight }
-    }
-
-    pub fn with_decode_failure(mut self, decode_failure: bool) -> Self {
-        if decode_failure {
-            self.error = tag_decode_failure(self.error);
-        }
-        self
     }
 
     /// 会话失败上报咽喉。非 pipe、无 insight、且码的类要求上报时发错误事件，

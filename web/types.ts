@@ -134,7 +134,6 @@ export interface InsightItem {
 
 export interface InstallResult {
   bytes_transferred: number;
-  insight?: InsightItem;
 }
 
 export type Dfs2SessionInsights = {
