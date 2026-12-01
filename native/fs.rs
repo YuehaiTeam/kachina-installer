@@ -287,11 +287,9 @@ impl<S> NetworkInsightStream<S> {
 
     fn record_completed(&mut self, total_bytes: u64) {
         if let Some(guard) = self.active_guard.take() {
-            guard.session().record_completed_part(
-                total_bytes,
-                self.net_wait,
-                self.response_received_time.elapsed(),
-            );
+            guard
+                .session()
+                .record_completed_part(total_bytes, self.net_wait);
         }
     }
 
@@ -339,10 +337,14 @@ impl<S> NetworkInsightStream<S> {
         if net_wait >= self.stall_window_start_wait + STALL_WINDOW {
             let progress = current_bytes.saturating_sub(self.stall_window_start_bytes);
             let threshold = stall_threshold(self.expected, current_bytes);
-            if progress < threshold {
+            if progress < threshold || (threshold == 0 && progress == 0) {
                 return Some((
                     NetFailure::stalled(),
-                    "less than min(5 KiB, remaining) in 5 s",
+                    if threshold == 0 {
+                        "no EOF within 5 s after receiving expected bytes"
+                    } else {
+                        "less than min(5 KiB, remaining) in 5 s"
+                    },
                 ));
             }
             self.stall_window_start_wait = net_wait;
@@ -848,7 +850,7 @@ pub async fn create_resolved_stream(
     .await
 }
 
-async fn open_http_stream(
+pub(crate) async fn open_http_stream(
     url: &str,
     offset: usize,
     size: usize,
@@ -1642,11 +1644,8 @@ mod tests {
         )
         .unwrap();
         // Establish fast reference speed (2 MiB/s) so ref/4 = 512 KiB/s
-        ctx.session.record_completed_part(
-            2 * 1024 * 1024,
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-        );
+        ctx.session
+            .record_completed_part(2 * 1024 * 1024, Duration::from_secs(1));
 
         // 1) Downstream backpressure pause (35s between reads) must NOT count as net_wait.
         {

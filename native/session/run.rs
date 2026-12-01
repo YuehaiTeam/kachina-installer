@@ -2476,16 +2476,18 @@ async fn install_files(
                             // the server cannot sign this window into one URL;
                             // retrying the same merged range signs the same
                             // refusal, so members fall back to whole files at
-                            // once with zero retries deducted
+                            // once, keeping prior retries without charging this refusal
                             Err(err) if crate::dfs::is_range_not_satisfiable(&err) => {
-                                tracing::warn!("merged range not satisfiable, fallback: {err:#}");
+                                tracing::warn!(
+                                    "merged range not satisfiable, fallback (merged_used={merged_used}): {err:#}"
+                                );
                                 break fallback_merged_files(
                                     settings,
                                     hash_key,
                                     files,
                                     MergedFallback::RangeNotSatisfiable {
                                         members: (0..files.len()).collect(),
-                                        merged_used: 0,
+                                        merged_used,
                                     },
                                     source_ctx,
                                     staging,
