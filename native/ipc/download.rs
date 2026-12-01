@@ -927,41 +927,11 @@ mod tests {
         data: Arc<Vec<u8>>,
         last: impl Fn(usize, usize, usize) -> usize + Send + Sync + 'static,
     ) -> (String, Requests, tokio::task::JoinHandle<()>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/package", listener.local_addr().unwrap());
-        let requests = Requests::default();
-        let (counts, last) = (requests.clone(), Arc::new(last));
-        let server = tokio::spawn(async move {
-            loop {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let (data, counts, last) = (data.clone(), counts.clone(), last.clone());
-                tokio::spawn(async move {
-                    let mut header = Vec::new();
-                    while !header.ends_with(b"\r\n\r\n") {
-                        header.push(socket.read_u8().await.unwrap());
-                    }
-                    let header = String::from_utf8(header).unwrap().to_lowercase();
-                    let range = header
-                        .lines()
-                        .find_map(|l| l.strip_prefix("range: bytes="))
-                        .unwrap();
-                    let (start, end) = range.split_once('-').unwrap();
-                    let start: usize = start.parse().unwrap();
-                    let end: usize = end.parse().unwrap();
-                    let nth = {
-                        let mut counts = counts.lock().unwrap();
-                        let count = counts.entry(start as u64).or_default();
-                        *count += 1;
-                        *count
-                    };
-                    let header = format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len(), end - start + 1);
-                    // the client hangs up early once a download failed
-                    let _ = socket.write_all(header.as_bytes()).await;
-                    let _ = socket.write_all(&data[start..=last(start, end, nth)]).await;
-                });
-            }
-        });
-        (url, requests, server)
+        let total = data.len();
+        custom_range_server(total, move |start, end, nth| {
+            data[start..=last(start, end, nth)].to_vec()
+        })
+        .await
     }
 
     fn sliced_args(parts: &[(u64, u64)], target: &std::path::Path, size: usize) -> InstallFileArgs {
@@ -990,61 +960,20 @@ mod tests {
     /// Runs `args` as the only job of a fresh download session whose URLs all
     /// resolve to `url`.
     async fn in_job(url: String, dir: &std::path::Path, args: InstallFileArgs) -> JobRun {
-        let id = uuid::Uuid::new_v4().to_string();
-        begin(Config {
-            id: id.clone(),
-            concurrency: 16,
-            dl_dir: dir.to_string_lossy().into_owned(),
-            prefetch_bytes: 256 * 1024 * 1024,
-            slow_speed_bytes: crate::session::download_plan::DEFAULT_SLOW_SPEED_BYTES,
-            max_retries: crate::session::download_plan::DEFAULT_MAX_RETRIES,
-        });
-        let ctx = context(
-            &Job {
-                session: id.clone(),
-                large: true,
+        in_job_with_config(
+            url,
+            Config {
+                id: uuid::Uuid::new_v4().to_string(),
+                concurrency: 16,
+                dl_dir: dir.to_string_lossy().into_owned(),
+                prefetch_bytes: 256 * 1024 * 1024,
+                slow_speed_bytes: crate::session::download_plan::DEFAULT_SLOW_SPEED_BYTES,
+                max_retries: crate::session::download_plan::DEFAULT_MAX_RETRIES,
             },
-            true,
+            args,
         )
-        .unwrap();
-        let (tx, mut rx) = mpsc::unbounded_channel::<(Resolve, bool)>();
-        let resolver = tokio::spawn(async move {
-            while let Some((query, _)) = rx.recv().await {
-                reply(Reply {
-                    id: query.id,
-                    url: Ok(url.clone()),
-                });
-            }
-        });
-        let run = tokio::time::timeout(
-            std::time::Duration::from_secs(20),
-            RESOLVER.scope(
-                tx,
-                CURRENT.scope(
-                    ctx.clone(),
-                    super::super::network::measure(super::super::progress_noop(), |notify| {
-                        ipc_install_file(args, notify)
-                    }),
-                ),
-            ),
-        )
-        .await;
-        finish(&ctx);
-        end(&id);
-        resolver.abort();
-        let (result, stats) = run.expect("job timed out");
-        let insights = ctx
-            .insights
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|i| i.lock().unwrap().clone())
-            .collect();
-        JobRun {
-            result,
-            stats,
-            insights,
-        }
+        .await
+        .0
     }
 
     // 合成不可压缩数据使分片跨越 Zstd 帧内部；中间片断流一次，覆盖落盘重试。
@@ -1411,8 +1340,9 @@ mod tests {
         let expected_fair = (2 * 1024 * 1024 + 200 * 1024) as f64 / 2.0;
         assert!((s.reference_speed() - expected_fair).abs() < 1.0);
 
-        // Tiny fast part (< 1 MiB and < 2s) must NOT enter completed median
+        // Tiny fast part (< 1 MiB and < 2s) and zero-net-wait parts must NOT enter completed median
         s.record_completed_part(100 * 1024, Duration::from_millis(500));
+        s.record_completed_part(4 * 1024 * 1024, Duration::ZERO);
         assert!((s.reference_speed() - expected_fair).abs() < 1.0);
 
         // Qualified completed parts: 2 MiB in 1s (2 MiB/s) and 4 MiB in 1s (4 MiB/s) -> median 3 MiB/s

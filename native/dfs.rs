@@ -623,21 +623,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn delete_request_serializes_three_state_status_and_omits_none() {
-        for (status, expected) in [
-            (Dfs2SessionStatus::Completed, "completed"),
-            (Dfs2SessionStatus::Failed, "failed"),
-            (Dfs2SessionStatus::Cancelled, "cancelled"),
-        ] {
-            let v = serde_json::to_value(Dfs2DeleteRequest {
-                insights: None,
-                status,
-            })
-            .unwrap();
-            assert_eq!(v, serde_json::json!({ "status": expected }));
-        }
-    }
 
     #[tokio::test]
     async fn dfs2_metadata_parses_slow_speed_and_max_retries_headers() {

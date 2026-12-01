@@ -1700,6 +1700,30 @@ mod tests {
             );
         }
 
+        // 2b) Hanging after delivering all declared bytes without EOF also triggers NET_STALLED.
+        {
+            let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+            let mut stream = NetworkInsightStream::new(
+                reader,
+                "http://example.test/no-eof",
+                vec![],
+                tokio::time::Instant::now(),
+                tokio::time::Instant::now(),
+                Some(128),
+                false,
+                None,
+            );
+            writer.write_all(&[0x5Au8; 128]).await.unwrap();
+            let mut body = [0u8; 128];
+            stream.read_exact(&mut body).await.unwrap();
+            let mut eof = [0u8; 1];
+            let err = stream.read(&mut eof).await.unwrap_err();
+            assert_eq!(
+                net_failure::find(&err).map(|f| f.tag),
+                Some("NET_STALLED".to_string())
+            );
+        }
+
         // 3) Slow drip-feed (20 KiB/s) triggers TOO_SLOW at 20s when allow_too_slow == true,
         //    and completes cleanly when allow_too_slow == false (budget exhausted).
         for allow_too_slow in [true, false] {

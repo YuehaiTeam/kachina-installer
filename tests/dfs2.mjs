@@ -144,7 +144,8 @@ function appDownloads(server) {
 }
 
 // The first slice feeds the decoder directly: cut off after it has delivered
-// bytes, it fails the attempt, and the next attempt fetches the whole file.
+// bytes, it retries the same slice range within the part budget instead of
+// falling back to a whole-file request.
 async function testSlicedInstall() {
   const label = 'DFS2 sliced installation';
   const server = await startServer({
@@ -173,14 +174,48 @@ async function testSlicedInstall() {
     assertDfs2BatchCoverage(server.dfs2State, label);
     const downloads = appDownloads(server);
     const first = downloads.find((d) => d.aborted);
-    if (
-      !first ||
-      first.end - first.start + 1 > MIB ||
-      !downloads.some((d) => d.whole && !d.aborted)
-    ) {
-      throw new Error(
-        `${label}: app.exe was not fetched in slices of at most 1 MiB and then whole: ${JSON.stringify(downloads)}`,
+    const retriedSameSlice =
+      first &&
+      downloads.some(
+        (d) => !d.aborted && d.start === first.start && d.end === first.end,
       );
+    const allWithinSliceLimit =
+      downloads.length > 0 &&
+      downloads.every((d) => d.end - d.start + 1 <= MIB && !d.whole);
+    if (!first || first.end - first.start + 1 > MIB || !retriedSameSlice || !allWithinSliceLimit) {
+      throw new Error(
+        `${label}: expected <=1 MiB slices with same-range retry and no whole-file fallback: ${JSON.stringify(downloads)}`,
+      );
+    }
+  } finally {
+    await cleanupTestDir(testDir);
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+async function testFailedInstall() {
+  const label = 'DFS2 failed installation DELETE status';
+  const server = await startServer({
+    partBytes: MIB,
+    maxRetries: 0,
+    abortSigned: (range, resource) => {
+      const app = appRange(resource);
+      return range.start === app.start && range.end < app.end;
+    },
+  });
+  const testDir = getTestDir('dfs2-failed');
+  try {
+    const result = await runInstaller(
+      './fixtures/test-app-v1/updater.exe',
+      [FLAGS, '-O', '-D', testDir, '--source', 'dfs2-v2'],
+      label,
+    );
+    if (result.exitCode === 0) {
+      throw new Error(`${label}: expected non-zero exit when maxRetries=0 and first slice aborts`);
+    }
+    const deleteStatus = server.dfs2State.deleteRequests.at(-1)?.body?.status;
+    if (deleteStatus !== 'failed') {
+      throw new Error(`${label}: expected DELETE status 'failed', got ${deleteStatus}`);
     }
   } finally {
     await cleanupTestDir(testDir);
@@ -308,6 +343,7 @@ async function main() {
   }
   if (scenario === 'online-install-dfs2-sliced') {
     await testSlicedInstall();
+    await testFailedInstall();
     console.log(`✓ ${scenario}`);
     return;
   }
