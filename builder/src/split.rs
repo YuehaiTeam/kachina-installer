@@ -66,6 +66,13 @@ pub async fn split_cli(args: SplitArgs) -> Result<(), String> {
     )
     .map_err(|e| format!("Failed to parse \\0META: {e}"))?;
 
+    if let Some(installer_val) = metadata.get("installer").filter(|v| !v.is_null()) {
+        let installer: crate::utils::metadata::InstallerInfo =
+            serde_json::from_value(installer_val.clone())
+                .map_err(|e| format!("Bad metadata.installer: {e}"))?;
+        crate::pack::verify_installer_head(&[&bytes[..installer_end as usize]], &installer)?;
+    }
+
     // data_split_hint：None = 全数据区可合并（单窗口）；Some([]) = 全独立。
     // 数据区为空（无文件只有头）时不产窗口，否则切出 0 字节 cas 块。
     let hint: Vec<(u64, u64)> = match metadata.get("data_split_hint") {
@@ -343,6 +350,50 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("truncated"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn installer_metadata_consistency_is_enforced_before_split() {
+        let dir = std::env::temp_dir().join(format!("kachina-split-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 计算头区 [0..installer_end] 清零 20 字节布局字段后的真实摘要
+        let probe = build_pack(br#"{"tag_name":"v1","hashed":[]}"#, 0);
+        let layout = parse_pack_layout(&probe).unwrap();
+        let installer_end = (layout.base_end + layout.config_len + layout.theme_len) as usize;
+        let mut cleared = probe[..installer_end].to_vec();
+        crate::pack_format::clear_layout(&mut cleared);
+        let mut hasher = XxHash3_128::new();
+        hasher.write(&cleared);
+        let xxh = format!("{:x}", hasher.finish_128());
+        let md5 = chksum_md5::hash(&cleared).to_hex_lowercase();
+
+        // 匹配时正常拆包
+        let good_meta = serde_json::json!({
+            "tag_name": "v1",
+            "hashed": [],
+            "installer": { "size": installer_end, "xxh": xxh, "md5": md5 }
+        });
+        let good_pack = build_pack(serde_json::to_string(&good_meta).unwrap().as_bytes(), 0);
+        let good_dir = dir.join("good");
+        std::fs::create_dir_all(&good_dir).unwrap();
+        run_split(&good_pack, &good_dir).await.unwrap();
+        assert!(good_dir.join("out").join("pack.json").exists());
+
+        // 不一致时拒绝拆包且不产出输出目录
+        let bad_meta = serde_json::json!({
+            "tag_name": "v1",
+            "hashed": [],
+            "installer": { "size": installer_end, "xxh": "0000bad0000" }
+        });
+        let bad_pack = build_pack(serde_json::to_string(&bad_meta).unwrap().as_bytes(), 0);
+        let bad_dir = dir.join("bad");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        let err = run_split(&bad_pack, &bad_dir).await.unwrap_err();
+        assert!(err.contains("xxh mismatch") && err.contains("0000bad0000"), "{err}");
+        assert!(!bad_dir.join("out").exists());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2,10 +2,18 @@ use std::path::PathBuf;
 
 use async_compression::tokio::bufread::ZstdEncoder;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use twox_hash::XxHash3_128;
 
 use crate::pack_format::embedded_name::{check_index_name, check_tlv_name, EmbeddedNameError};
-use crate::pack_format::{get_header_size, preferred_file_hash, LAYOUT_MARKER, TLV_MAGIC};
-use crate::{cli::PackArgs, local::get_reader_for_bundle, utils::metadata::RepoMetadata};
+use crate::pack_format::{
+    clear_layout, get_header_size, preferred_file_hash, CLEAR_LAYOUT_HEAD_LEN, LAYOUT_MARKER,
+    TLV_MAGIC,
+};
+use crate::{
+    cli::PackArgs,
+    local::get_reader_for_bundle,
+    utils::metadata::{InstallerInfo, RepoMetadata},
+};
 
 pub struct PackFile {
     pub name: String,
@@ -16,7 +24,7 @@ pub struct PackFile {
 pub struct PackConfig {
     pub config: serde_json::Value,
     pub metadata: Option<RepoMetadata>,
-    pub image: Option<PackFile>,
+    pub image: Option<Vec<u8>>,
     pub files: Vec<PackFile>,
     pub icon_path: Option<PathBuf>,
 }
@@ -74,11 +82,7 @@ pub async fn pack_cli(args: PackArgs) -> Result<(), String> {
         let data = prepare_theme_bytes(raw)
             .await
             .map_err(|e| format!("Failed to compress image {:?}: {e}", image))?;
-        Some(PackFile {
-            name: "\0IMAGE".to_string(),
-            size: data.len(),
-            data: Box::new(std::io::Cursor::new(data)) as Box<dyn AsyncRead + Unpin + Send>,
-        })
+        Some(data)
     } else {
         None
     };
@@ -286,6 +290,10 @@ pub async fn pack(
         }
     }
 
+    let expected_installer = (!files.is_empty())
+        .then(|| config.metadata.as_ref().and_then(|m| m.installer.clone()))
+        .flatten();
+
     let metadata_bytes = if let Some(metadata) = config.metadata {
         println!("Writing metadata...");
         Some(embed_metadata_bytes(metadata))
@@ -307,9 +315,9 @@ pub async fn pack(
     current_offset += config_bytes.len() + get_header_size("\0CONFIG");
     // insert image to index
     if let Some(img) = config.image.as_ref() {
-        let offset = current_offset + get_header_size(&img.name);
-        index.push((img.name.clone(), img.size as u32, offset as u32));
-        current_offset = offset + img.size;
+        let offset = current_offset + get_header_size("\0IMAGE");
+        index.push(("\0IMAGE".to_string(), img.len() as u32, offset as u32));
+        current_offset = offset + img.len();
     }
     // insert metadata to index
     if let Some(metadata_bytes) = metadata_bytes.as_ref() {
@@ -349,7 +357,7 @@ pub async fn pack(
             base_data.len() as u32,
             (config_bytes.len() + get_header_size("\0CONFIG")) as u32,
             if let Some(img) = config.image.as_ref() {
-                (img.size + get_header_size(&img.name)) as u32
+                (img.len() + get_header_size("\0IMAGE")) as u32
             } else {
                 0
             },
@@ -372,13 +380,50 @@ pub async fn pack(
         return Err(format!("Failed to find pe string: {pe_string:?}"));
     }
     pe_str.copy_from_slice(&index_pre);
+
+    let config_bytes = config_bytes.as_bytes();
+    let config_len = u32::try_from(config_bytes.len()).map_err(|_| {
+        format!(
+            "\\0CONFIG is {} bytes, over the 4 GiB an entry can hold",
+            config_bytes.len()
+        )
+    })?;
+    let config_header = encode_tlv_header("\0CONFIG", config_len)
+        .map_err(|e| format!("Failed to encode config header: {e}"))?;
+    let image_header = if let Some(image_bytes) = config.image.as_deref() {
+        let image_len = u32::try_from(image_bytes.len()).map_err(|_| {
+            format!(
+                "\\0IMAGE is {} bytes, over the 4 GiB an entry can hold",
+                image_bytes.len()
+            )
+        })?;
+        Some(
+            encode_tlv_header("\0IMAGE", image_len)
+                .map_err(|e| format!("Failed to encode image header: {e}"))?,
+        )
+    } else {
+        None
+    };
+
+    if let Some(expected) = expected_installer.as_ref() {
+        if let (Some(img_hdr), Some(img_bytes)) =
+            (image_header.as_deref(), config.image.as_deref())
+        {
+            verify_installer_head(
+                &[&base_data, &config_header, config_bytes, img_hdr, img_bytes],
+                expected,
+            )?;
+        } else {
+            verify_installer_head(&[&base_data, &config_header, config_bytes], expected)?;
+        }
+    }
+
     // copy base to output, not closing output file
     println!("Writing base...");
     output.write_all(&base_data).await.unwrap();
     // write config
     println!("Writing config...");
-    let config_bytes = config_bytes.as_bytes();
-    let res = write_header(&mut output, "\0CONFIG", config_bytes.len() as u32).await;
+    let res = output.write_all(&config_header).await;
     if res.is_err() {
         return Err(format!("Failed to write header: {:?}", res.err()));
     }
@@ -387,11 +432,13 @@ pub async fn pack(
         return Err(format!("Failed to write config: {:?}", res.err()));
     }
     // if theme exists, write theme
-    if let Some(image) = config.image.as_mut() {
+    if let (Some(img_hdr), Some(img_bytes)) = (image_header.as_deref(), config.image.as_deref()) {
         println!("Writing image...");
-        let res = write_file(&mut output, image).await;
-        if res.is_err() {
-            return Err(format!("Failed to write image: {:?}", res.err()));
+        if let Err(err) = output.write_all(img_hdr).await {
+            return Err(format!("Failed to write image: {:?}", err));
+        }
+        if let Err(err) = output.write_all(img_bytes).await {
+            return Err(format!("Failed to write image: {:?}", err));
         }
     }
     if !files.is_empty() {
@@ -476,10 +523,6 @@ async fn prepare_theme_bytes(raw: Vec<u8>) -> Result<Vec<u8>, tokio::io::Error> 
 }
 
 fn validate_pack_names(config: &PackConfig) -> Result<(), EmbeddedNameError> {
-    if let Some(image) = &config.image {
-        check_tlv_name(&image.name)?;
-        check_index_name(&image.name)?;
-    }
     for file in &config.files {
         check_tlv_name(&file.name)?;
         check_index_name(&file.name)?;
@@ -487,11 +530,83 @@ fn validate_pack_names(config: &PackConfig) -> Result<(), EmbeddedNameError> {
     Ok(())
 }
 
-pub async fn write_header(
-    output: &mut (impl AsyncWrite + std::marker::Unpin),
-    name: &str,
-    size: u32,
-) -> Result<(), tokio::io::Error> {
+/// 按客户端 `clear_layout` 相同口径校验安装包头区 `[0..installer_end]`：
+/// 先汇总各切片总长度核对 `size`，再将前 `CLEAR_LAYOUT_HEAD_LEN` 字节在栈上清零布局字段后
+/// 按需计算 `xxh`（小写 `{:x}`）与 `md5`（小写 hex）并比对。
+pub(crate) fn verify_installer_head(
+    parts: &[&[u8]],
+    expected: &InstallerInfo,
+) -> Result<(), String> {
+    let total_len: u64 = parts.iter().map(|p| p.len() as u64).sum();
+    if total_len != expected.size {
+        return Err(format!(
+            "metadata.installer size mismatch: expected {}, got {total_len}",
+            expected.size
+        ));
+    }
+    if expected.xxh.is_none() && expected.md5.is_none() {
+        return Ok(());
+    }
+
+    let mut head = [0u8; CLEAR_LAYOUT_HEAD_LEN];
+    let mut head_len = 0usize;
+    let mut tail_part_idx = parts.len();
+    let mut tail_offset = 0usize;
+    for (idx, part) in parts.iter().enumerate() {
+        let take = (CLEAR_LAYOUT_HEAD_LEN - head_len).min(part.len());
+        head[head_len..head_len + take].copy_from_slice(&part[..take]);
+        head_len += take;
+        if head_len == CLEAR_LAYOUT_HEAD_LEN {
+            tail_part_idx = idx;
+            tail_offset = take;
+            break;
+        }
+    }
+    clear_layout(&mut head[..head_len]);
+
+    let mut xxh = expected.xxh.is_some().then(XxHash3_128::new);
+    let mut md5 = expected.md5.is_some().then(chksum_md5::MD5::new);
+    let mut feed = |bytes: &[u8]| {
+        if let Some(h) = &mut xxh {
+            h.write(bytes);
+        }
+        if let Some(h) = &mut md5 {
+            h.update(bytes);
+        }
+    };
+    feed(&head[..head_len]);
+    if tail_part_idx < parts.len() {
+        let rest = &parts[tail_part_idx][tail_offset..];
+        if !rest.is_empty() {
+            feed(rest);
+        }
+        for part in &parts[tail_part_idx + 1..] {
+            if !part.is_empty() {
+                feed(part);
+            }
+        }
+    }
+
+    if let (Some(expected_xxh), Some(hasher)) = (expected.xxh.as_deref(), xxh) {
+        let actual = format!("{:x}", hasher.finish_128());
+        if actual != expected_xxh {
+            return Err(format!(
+                "metadata.installer xxh mismatch: expected {expected_xxh}, got {actual}"
+            ));
+        }
+    }
+    if let (Some(expected_md5), Some(hasher)) = (expected.md5.as_deref(), md5) {
+        let actual = hasher.digest().to_hex_lowercase();
+        if actual != expected_md5 {
+            return Err(format!(
+                "metadata.installer md5 mismatch: expected {expected_md5}, got {actual}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn encode_tlv_header(name: &str, size: u32) -> Result<Vec<u8>, tokio::io::Error> {
     check_tlv_name(name).map_err(|err| {
         tokio::io::Error::new(tokio::io::ErrorKind::InvalidInput, err.to_string())
     })?;
@@ -506,11 +621,21 @@ pub async fn write_header(
             ),
         )
     })?;
-    let size = size.to_be_bytes();
-    output.write_all(TLV_MAGIC).await?;
-    output.write_all(&namelen.to_be_bytes()).await?;
-    output.write_all(name).await?;
-    output.write_all(&size).await?;
+    let mut header = Vec::with_capacity(TLV_MAGIC.len() + 2 + name.len() + 4);
+    header.extend_from_slice(TLV_MAGIC);
+    header.extend_from_slice(&namelen.to_be_bytes());
+    header.extend_from_slice(name);
+    header.extend_from_slice(&size.to_be_bytes());
+    Ok(header)
+}
+
+pub async fn write_header(
+    output: &mut (impl AsyncWrite + std::marker::Unpin),
+    name: &str,
+    size: u32,
+) -> Result<(), tokio::io::Error> {
+    let header = encode_tlv_header(name, size)?;
+    output.write_all(&header).await?;
     Ok(())
 }
 
@@ -790,5 +915,336 @@ mod tests {
         let mut png = super::PNG_MAGIC.to_vec();
         png.extend(std::iter::repeat_n(b'A', 256));
         assert_eq!(super::prepare_theme_bytes(png.clone()).await.unwrap(), png);
+    }
+
+    #[test]
+    fn verify_installer_head_covers_clear_layout_slices_and_field_matrix() {
+        use crate::pack_format::{clear_layout, CLEAR_LAYOUT_HEAD_LEN};
+        use crate::utils::metadata::InstallerInfo;
+        use twox_hash::XxHash3_128;
+
+        let mut head = vec![0x5Au8; 1024];
+        let layout = super::gen_index_header(0x1122_3344, 128, 64, 32, 16);
+        head[64..64 + layout.len()].copy_from_slice(&layout);
+
+        let mut expected_bytes = head.clone();
+        assert!(clear_layout(&mut expected_bytes[..CLEAR_LAYOUT_HEAD_LEN]));
+        let mut xxh_hasher = XxHash3_128::new();
+        xxh_hasher.write(&expected_bytes);
+        let xxh = format!("{:x}", xxh_hasher.finish_128());
+        let md5 = chksum_md5::hash(&expected_bytes).to_hex_lowercase();
+
+        let full = InstallerInfo {
+            size: head.len() as u64,
+            md5: Some(md5.clone()),
+            xxh: Some(xxh.clone()),
+        };
+        // 单切片与多切片（含跨越 512 字节清零窗口边界与空切片）结果完全一致
+        super::verify_installer_head(&[&head], &full).unwrap();
+        super::verify_installer_head(
+            &[&head[..70], &[], &head[70..600], &head[600..]],
+            &full,
+        )
+        .unwrap();
+        super::verify_installer_head(
+            &[&head[..CLEAR_LAYOUT_HEAD_LEN], &head[CLEAR_LAYOUT_HEAD_LEN..]],
+            &full,
+        )
+        .unwrap();
+
+        // 仅 xxh / 仅 md5 / 仅 size 无摘要
+        let xxh_only = InstallerInfo {
+            size: head.len() as u64,
+            md5: None,
+            xxh: Some(xxh.clone()),
+        };
+        super::verify_installer_head(&[&head[..200], &head[200..]], &xxh_only).unwrap();
+
+        let md5_only = InstallerInfo {
+            size: head.len() as u64,
+            md5: Some(md5.clone()),
+            xxh: None,
+        };
+        super::verify_installer_head(&[&head], &md5_only).unwrap();
+
+        let size_only = InstallerInfo {
+            size: head.len() as u64,
+            md5: None,
+            xxh: None,
+        };
+        super::verify_installer_head(&[&head[..300], &head[300..]], &size_only).unwrap();
+
+        // 短于 512 字节的多切片头区同样正确抹零布局头
+        let mut short = vec![0x33u8; 160];
+        short[32..32 + layout.len()].copy_from_slice(&layout);
+        let mut short_cleared = short.clone();
+        assert!(clear_layout(&mut short_cleared));
+        let mut short_hasher = XxHash3_128::new();
+        short_hasher.write(&short_cleared);
+        let short_info = InstallerInfo {
+            size: short.len() as u64,
+            md5: Some(chksum_md5::hash(&short_cleared).to_hex_lowercase()),
+            xxh: Some(format!("{:x}", short_hasher.finish_128())),
+        };
+        super::verify_installer_head(&[&short[..40], &short[40..]], &short_info).unwrap();
+
+        // size / xxh / md5 三类错配均精准报错
+        let bad_size = InstallerInfo {
+            size: head.len() as u64 + 1,
+            md5: Some(md5.clone()),
+            xxh: Some(xxh.clone()),
+        };
+        let err = super::verify_installer_head(&[&head], &bad_size).unwrap_err();
+        assert!(
+            err.contains("size mismatch") && err.contains("1025") && err.contains("1024"),
+            "{err}"
+        );
+
+        let bad_xxh = InstallerInfo {
+            size: head.len() as u64,
+            md5: Some(md5.clone()),
+            xxh: Some("deadbeef".into()),
+        };
+        let err = super::verify_installer_head(&[&head], &bad_xxh).unwrap_err();
+        assert!(
+            err.contains("xxh mismatch") && err.contains("deadbeef") && err.contains(&xxh),
+            "{err}"
+        );
+
+        let bad_md5 = InstallerInfo {
+            size: head.len() as u64,
+            md5: Some("00000000000000000000000000000000".into()),
+            xxh: Some(xxh),
+        };
+        let err = super::verify_installer_head(&[&head], &bad_md5).unwrap_err();
+        assert!(
+            err.contains("md5 mismatch")
+                && err.contains("00000000000000000000000000000000")
+                && err.contains(&md5),
+            "{err}"
+        );
+    }
+
+    #[cfg(windows)]
+    mod pack_cli_installer_check_tests {
+        use std::path::{Path, PathBuf};
+
+        use super::super::pack_cli;
+        use crate::cli::PackArgs;
+        use crate::utils::metadata::{FileMeta, InstallerInfo, RepoMetadata};
+
+        fn sample_pe() -> PathBuf {
+            let root = std::env::var_os("SystemRoot")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+            root.join("System32").join("cmd.exe")
+        }
+
+        fn hash_bytes(bytes: &[u8]) -> (String, String) {
+            let mut xxh = twox_hash::XxHash3_128::new();
+            xxh.write(bytes);
+            let md5 = chksum_md5::hash(bytes).to_hex_lowercase();
+            (format!("{:x}", xxh.finish_128()), md5)
+        }
+
+        fn pack_args(
+            base: &Path,
+            config: &Path,
+            output: &Path,
+            metadata: Option<PathBuf>,
+            data_dir: Option<PathBuf>,
+            image: Option<PathBuf>,
+        ) -> PackArgs {
+            PackArgs {
+                output: output.to_path_buf(),
+                config: config.to_path_buf(),
+                image,
+                metadata,
+                data_dir,
+                icon: None,
+                base: Some(base.to_path_buf()),
+            }
+        }
+
+        fn write_metadata(path: &Path, installer: Option<InstallerInfo>) {
+            let meta = RepoMetadata {
+                repo_name: "Demo".into(),
+                tag_name: "v1".into(),
+                hashed: vec![FileMeta {
+                    file_name: "a.txt".into(),
+                    size: 5,
+                    md5: None,
+                    xxh: Some("filehash".into()),
+                    installer: None,
+                }],
+                patches: vec![],
+                installer,
+                deletes: vec![],
+                packing_info: vec![],
+                data_split_hint: None,
+            };
+            std::fs::write(path, serde_json::to_vec(&meta).unwrap()).unwrap();
+        }
+
+        #[tokio::test]
+        async fn pack_cli_enforces_installer_head_and_preserves_exempt_paths() {
+            let dir = std::env::temp_dir()
+                .join(format!("kachina-pack-check-{}", uuid::Uuid::new_v4()));
+            let data_dir = dir.join("data");
+            std::fs::create_dir_all(&data_dir).unwrap();
+            let pe = sample_pe();
+            let config = dir.join("config.json");
+            std::fs::write(
+                &config,
+                r#"{"windowTitle":"Demo Title","appName":"DemoApp"}"#,
+            )
+            .unwrap();
+            let image = dir.join("theme.css");
+            std::fs::write(
+                &image,
+                ".card { background: #1e1e1e; color: #f0f0f0; }\n".repeat(8),
+            )
+            .unwrap();
+            std::fs::write(data_dir.join("filehash"), b"hello").unwrap();
+
+            // 构造一次基准在线包（无图与带图各一份）
+            let updater = dir.join("updater.exe");
+            pack_cli(pack_args(&pe, &config, &updater, None, None, None))
+                .await
+                .unwrap();
+            let updater_bytes = std::fs::read(&updater).unwrap();
+            let (xxh, md5) = hash_bytes(&updater_bytes);
+
+            let updater_img = dir.join("updater-img.exe");
+            pack_cli(pack_args(
+                &pe,
+                &config,
+                &updater_img,
+                None,
+                None,
+                Some(image.clone()),
+            ))
+            .await
+            .unwrap();
+            let updater_img_bytes = std::fs::read(&updater_img).unwrap();
+            let (img_xxh, img_md5) = hash_bytes(&updater_img_bytes);
+
+            // 无图离线包一致通过
+            let meta_plain = dir.join("meta-plain.json");
+            write_metadata(
+                &meta_plain,
+                Some(InstallerInfo {
+                    size: updater_bytes.len() as u64,
+                    md5: Some(md5),
+                    xxh: Some(xxh.clone()),
+                }),
+            );
+            let out_plain = dir.join("offline-plain.exe");
+            pack_cli(pack_args(
+                &pe,
+                &config,
+                &out_plain,
+                Some(meta_plain.clone()),
+                Some(data_dir.clone()),
+                None,
+            ))
+            .await
+            .unwrap();
+            assert!(out_plain.exists());
+
+            // 带 --image 离线包一致通过（走主题 zstd 压缩路径）
+            let meta_img = dir.join("meta-img.json");
+            write_metadata(
+                &meta_img,
+                Some(InstallerInfo {
+                    size: updater_img_bytes.len() as u64,
+                    md5: Some(img_md5),
+                    xxh: Some(img_xxh),
+                }),
+            );
+            let out_img = dir.join("offline-img.exe");
+            pack_cli(pack_args(
+                &pe,
+                &config,
+                &out_img,
+                Some(meta_img),
+                Some(data_dir.clone()),
+                Some(image.clone()),
+            ))
+            .await
+            .unwrap();
+            assert!(out_img.exists());
+
+            // 错配时拒绝（带图走完头区哈希比对），不覆写既有目标文件且不残留临时文件
+            let meta_bad = dir.join("meta-bad.json");
+            write_metadata(
+                &meta_bad,
+                Some(InstallerInfo {
+                    size: updater_img_bytes.len() as u64,
+                    md5: None,
+                    xxh: Some("deadbeef".into()),
+                }),
+            );
+            let protected = dir.join("existing.exe");
+            std::fs::write(&protected, b"keep-existing-installer").unwrap();
+            let err = pack_cli(pack_args(
+                &pe,
+                &config,
+                &protected,
+                Some(meta_bad),
+                Some(data_dir.clone()),
+                Some(image),
+            ))
+            .await
+            .unwrap_err();
+            assert!(err.contains("xxh mismatch") && err.contains("deadbeef"), "{err}");
+            assert_eq!(std::fs::read(&protected).unwrap(), b"keep-existing-installer");
+            let leftover_tmp = std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .any(|e| e.file_name().to_string_lossy().contains(".kachina-tmp-"));
+            assert!(!leftover_tmp, "failed pack left temporary output behind");
+
+            // 豁免路径 1：metadata.installer = None 的离线包通过
+            let meta_none = dir.join("meta-none.json");
+            write_metadata(&meta_none, None);
+            let out_none = dir.join("offline-no-installer.exe");
+            pack_cli(pack_args(
+                &pe,
+                &config,
+                &out_none,
+                Some(meta_none),
+                Some(data_dir),
+                None,
+            ))
+            .await
+            .unwrap();
+            assert!(out_none.exists());
+
+            // 豁免路径 2：空 files 的在线包即使携带不匹配的 metadata.installer 也通过
+            let meta_online_bad = dir.join("meta-online-bad.json");
+            write_metadata(
+                &meta_online_bad,
+                Some(InstallerInfo {
+                    size: 123,
+                    md5: None,
+                    xxh: Some("deadbeef".into()),
+                }),
+            );
+            let out_online = dir.join("online-with-meta.exe");
+            pack_cli(pack_args(
+                &pe,
+                &config,
+                &out_online,
+                Some(meta_online_bad),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+            assert!(out_online.exists());
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

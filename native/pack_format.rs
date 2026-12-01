@@ -20,6 +20,8 @@ pub const TLV_MAGIC: &[u8; 4] = b"!IN\0";
 pub const LAYOUT_MARKER: &[u8] = b"!KachinaInstaller!";
 /// 布局头位于 PE 头部的 DOS stub，只在文件开头这一段内查找。
 pub const LAYOUT_SEARCH_LEN: usize = 64 * 1024;
+/// 抹布局头时缓存的文件开头长度；布局头位于 PE 的 DOS stub 内。
+pub const CLEAR_LAYOUT_HEAD_LEN: usize = 512;
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct Embedded {

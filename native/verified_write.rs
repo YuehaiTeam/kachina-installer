@@ -10,7 +10,7 @@ use std::io::{self, BufWriter, Read, Seek, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::pack_format::clear_layout;
+use crate::pack_format::{clear_layout, CLEAR_LAYOUT_HEAD_LEN};
 
 /// 写出内容应有的大小与 hash。`md5` 优先于 `xxh`（与数据块命名一致）；两者都没有时
 /// 大小与 hash 都不核对。
@@ -201,16 +201,13 @@ impl Digest {
     }
 }
 
-/// 抹布局头时先攒下的文件开头长度；布局头在 PE 的 DOS stub 里。
-const HEAD_LEN: usize = 512;
-
 /// 写入 `inner` 的同时计算 hash、累计字节数；`write` 开头检查取消。
 pub struct HashingWriter<'a, W: Write> {
     inner: W,
     expected: Expected,
     digest: Option<Digest>,
     written: u64,
-    /// 需要抹布局头时，文件开头攒满 `HEAD_LEN` 之前的内容
+    /// 需要抹布局头时，文件开头攒满 `CLEAR_LAYOUT_HEAD_LEN` 之前的内容
     head: Option<Vec<u8>>,
     cancelled: &'a dyn Fn() -> bool,
     progress: Option<Throttle<'a>>,
@@ -235,7 +232,7 @@ impl<'a, W: Write> HashingWriter<'a, W> {
             expected,
             digest,
             written: 0,
-            head: clear_layout_header.then(|| Vec::with_capacity(HEAD_LEN)),
+            head: clear_layout_header.then(|| Vec::with_capacity(CLEAR_LAYOUT_HEAD_LEN)),
             cancelled,
             progress: None,
         }
@@ -279,7 +276,7 @@ impl<'a, W: Write> HashingWriter<'a, W> {
         Ok(())
     }
 
-    /// 写出不足 `HEAD_LEN` 的文件开头、刷出缓冲并核对；返回内层写入器与写出结果。
+    /// 写出不足 `CLEAR_LAYOUT_HEAD_LEN` 的文件开头、刷出缓冲并核对；返回内层写入器与写出结果。
     pub fn finish(mut self) -> Result<(W, Written), Failure> {
         self.flush_head().map_err(Failure::Write)?;
         self.inner.flush().map_err(Failure::Write)?;
@@ -338,9 +335,9 @@ impl<W: Write> Write for HashingWriter<'_, W> {
             self.emit(buf)?;
             return Ok(buf.len());
         };
-        let take = (HEAD_LEN - head.len()).min(buf.len());
+        let take = (CLEAR_LAYOUT_HEAD_LEN - head.len()).min(buf.len());
         head.extend_from_slice(&buf[..take]);
-        if head.len() == HEAD_LEN {
+        if head.len() == CLEAR_LAYOUT_HEAD_LEN {
             self.flush_head()?;
         }
         Ok(take)
