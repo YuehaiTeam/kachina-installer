@@ -102,8 +102,6 @@ pub struct IpcError {
     pub network: Option<(String, String)>,
     /// 没有网络失败时，链上本地 io 错误的码，用途同 `network`。
     pub local_io: Option<String>,
-    /// 是否为解码/校验/打补丁侧错误（与下载侧网络读错误按结构区分）。
-    pub decode_failure: bool,
 }
 
 impl IpcError {
@@ -137,7 +135,6 @@ impl IpcError {
             insight: err.insight.clone(),
             network,
             local_io,
-            decode_failure: crate::utils::error::is_decode_failure(&err.error),
         }
     }
 
@@ -168,11 +165,6 @@ impl IpcError {
             })
         } else {
             anyhow::anyhow!(self.message)
-        };
-        let error = if self.decode_failure {
-            crate::utils::error::tag_decode_failure(error)
-        } else {
-            error
         };
         TACommandError {
             error,
@@ -217,7 +209,6 @@ pub enum IpcResult {
 impl IpcResult {
     pub fn insight(&self) -> Option<InsightItem> {
         match self {
-            IpcResult::InstallFile(r) => r.insight.clone(),
             IpcResult::InstallMultichunkStream(r) => Some(r.insight.clone()),
             _ => None,
         }
@@ -278,7 +269,6 @@ mod tests {
                         insight: Some(insight(Some("HASH_MISMATCH_ERR"))),
                         network: Some(("NET_RESET".into(), "DOWNLOAD_FAILED".into())),
                         local_io: None,
-                        decode_failure: false,
                     }),
                 ],
                 insight: insight(None),
@@ -376,26 +366,9 @@ mod tests {
         assert!(
             matches!(extract(&ta.error), Extracted::Uncoded { detail } if detail.contains("ipc shape"))
         );
-    }
 
-    #[test]
-    fn decode_failure_flag_survives_pipe() {
         use crate::fs::ClassifiedNetworkError;
-        use crate::utils::error::{is_decode_failure, tag_decode_failure};
         use crate::utils::net_failure::{self, NetFailure};
-
-        let err = TACommandError::new(tag_decode_failure(anyhow::anyhow!("bad zstd block")));
-        let back = roundtrip(&PipeMsg::Err(
-            "d".into(),
-            IpcError::from_ta(&err),
-            network::Stats::default(),
-        ));
-        let PipeMsg::Err(_, ipc, _) = back else {
-            panic!("variant lost");
-        };
-        let ta = ipc.into_ta();
-        assert!(is_decode_failure(&ta.error));
-
         let net_err = TACommandError::new(anyhow::Error::new(ClassifiedNetworkError {
             failure: NetFailure::short_body(),
             original_error: Box::new(std::io::Error::new(
@@ -413,7 +386,6 @@ mod tests {
             panic!("variant lost");
         };
         let ta = ipc.into_ta();
-        assert!(!is_decode_failure(&ta.error));
         let net = net_failure::find(&*ta.error).expect("network failure classification preserved");
         assert_eq!(net.tag, "NET_SHORT_BODY");
     }

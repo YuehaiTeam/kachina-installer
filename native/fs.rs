@@ -66,22 +66,6 @@ pub const LARGE_PART_MIN_SPEED: u64 = 100 * 1024;
 pub const REF_GUARDRAIL_DIVISOR: f64 = 4.0;
 pub const REMAINING_EXEMPT_SECS: f64 = 15.0;
 
-pub struct StreamHealth {
-    pub slow_speed_bytes: u64,
-    pub allow_too_slow: bool,
-    pub session: Option<Arc<crate::ipc::download::Session>>,
-}
-
-impl Default for StreamHealth {
-    fn default() -> Self {
-        Self {
-            slow_speed_bytes: crate::session::download_plan::DEFAULT_SLOW_SPEED_BYTES,
-            allow_too_slow: true,
-            session: None,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SlowCheckInput {
     pub net_wait: Duration,
@@ -149,7 +133,6 @@ pub struct NetworkInsightStream<S> {
     stall_window_start_wait: Duration,
     stall_window_start_bytes: u64,
 
-    slow_speed_bytes: u64,
     allow_too_slow: bool,
     active_guard: Option<crate::ipc::download::ActiveStreamGuard>,
 
@@ -254,6 +237,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for NetworkInsightStream<S> {
 }
 
 impl<S> NetworkInsightStream<S> {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         stream: S,
         url: &str,
@@ -261,11 +245,12 @@ impl<S> NetworkInsightStream<S> {
         request_start_time: tokio::time::Instant,
         response_received_time: tokio::time::Instant,
         expected: Option<u64>,
-        health: StreamHealth,
+        allow_too_slow: bool,
+        session: Option<Arc<crate::ipc::download::Session>>,
     ) -> Self {
         let ttfb = request_start_time.elapsed().as_millis() as u32;
         let url = crate::utils::url::sanitize_url_for_logging(url);
-        let active_guard = health.session.as_ref().map(|s| s.register_active_stream());
+        let active_guard = session.as_ref().map(|s| s.register_active_stream());
 
         let insight = Arc::new(Mutex::new(InsightItem {
             url: url.clone(),
@@ -288,8 +273,7 @@ impl<S> NetworkInsightStream<S> {
             waiting_since: None,
             stall_window_start_wait: Duration::ZERO,
             stall_window_start_bytes: 0,
-            slow_speed_bytes: health.slow_speed_bytes,
-            allow_too_slow: health.allow_too_slow,
+            allow_too_slow,
             active_guard,
             health_timer: Box::pin(tokio::time::sleep(STALL_WINDOW)),
         }
@@ -314,9 +298,11 @@ impl<S> NetworkInsightStream<S> {
     fn next_health_check_wait(&self, current_wait: Duration) -> Duration {
         let stall_at = self.stall_window_start_wait + STALL_WINDOW;
         if current_wait < SLOW_WINDOW
-            && self.slow_speed_bytes > 0
             && self.allow_too_slow
-            && self.active_guard.is_some()
+            && self
+                .active_guard
+                .as_ref()
+                .is_some_and(|g| g.session().slow_speed_bytes > 0)
         {
             stall_at.min(SLOW_WINDOW)
         } else {
@@ -367,12 +353,13 @@ impl<S> NetworkInsightStream<S> {
         let Some(guard) = &self.active_guard else {
             return None;
         };
-        let ref_speed_bps = guard.session().reference_speed();
+        let session = guard.session();
+        let ref_speed_bps = session.reference_speed();
         if let Some(reason) = evaluate_slow_cutoff(SlowCheckInput {
             net_wait,
             received_bytes: current_bytes,
             expected_bytes: self.expected,
-            slow_speed_bytes: self.slow_speed_bytes,
+            slow_speed_bytes: session.slow_speed_bytes,
             allow_too_slow: self.allow_too_slow,
             ref_speed_bps,
         }) {
@@ -954,10 +941,6 @@ async fn open_http_stream(
     let session = crate::ipc::download::CURRENT
         .try_with(|c| c.session.clone())
         .ok();
-    let slow_speed_bytes = session.as_ref().map_or(
-        crate::session::download_plan::DEFAULT_SLOW_SPEED_BYTES,
-        |s| s.slow_speed_bytes,
-    );
     // 创建NetworkInsightStream包装
     let insight_stream = NetworkInsightStream::new(
         reader,
@@ -966,11 +949,8 @@ async fn open_http_stream(
         request_start_time,
         response_received_time,
         expected,
-        StreamHealth {
-            slow_speed_bytes,
-            allow_too_slow,
-            session,
-        },
+        allow_too_slow,
+        session,
     );
 
     let insight_handle = insight_stream.get_insight_handle();
@@ -1678,11 +1658,8 @@ mod tests {
                 now,
                 now,
                 Some(200 * 1024),
-                StreamHealth {
-                    slow_speed_bytes: 30 * 1024,
-                    allow_too_slow: true,
-                    session: Some(ctx.session.clone()),
-                },
+                true,
+                Some(ctx.session.clone()),
             );
             writer.write_all(&vec![1u8; 100 * 1024]).await.unwrap();
             let mut buf = vec![0u8; 100 * 1024];
@@ -1713,11 +1690,8 @@ mod tests {
                 tokio::time::Instant::now(),
                 tokio::time::Instant::now(),
                 Some(2048),
-                StreamHealth {
-                    slow_speed_bytes: 0, // even with TOO_SLOW disabled, STALLED still fires
-                    allow_too_slow: false,
-                    session: Some(ctx.session.clone()),
-                },
+                false,
+                None, // even with TOO_SLOW disabled, STALLED still fires
             );
             let mut buf = [0u8; 64];
             let err = stream.read(&mut buf).await.unwrap_err();
@@ -1752,11 +1726,8 @@ mod tests {
                 tokio::time::Instant::now(),
                 tokio::time::Instant::now(),
                 Some(if allow_too_slow { expected } else { total }),
-                StreamHealth {
-                    slow_speed_bytes: 30 * 1024,
-                    allow_too_slow,
-                    session: Some(ctx.session.clone()),
-                },
+                allow_too_slow,
+                Some(ctx.session.clone()),
             );
             let mut got = Vec::new();
             let res = stream.read_to_end(&mut got).await;

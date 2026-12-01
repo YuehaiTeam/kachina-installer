@@ -311,6 +311,18 @@ pub fn extract(err: &anyhow::Error) -> Extracted {
     }
 }
 
+/// Local I/O errors that cannot be fixed by retrying or switching download source.
+pub fn is_fatal_local(err: &anyhow::Error) -> bool {
+    matches!(
+        extract(err),
+        Extracted::Coded(c)
+            if matches!(
+                c.code,
+                DISK_FULL | FILE_IN_USE | FILE_IO_FAILED | PERMISSION_DENIED
+            )
+    )
+}
+
 /// Whether the copy button is worth showing: someone on the other end can act
 /// on the copied text. Download (N), server (S) and metadata API (M) failures
 /// carry a session / event id the operator can look up; uncoded errors are our

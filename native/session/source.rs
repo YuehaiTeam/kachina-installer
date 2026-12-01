@@ -1007,7 +1007,7 @@ pub async fn cleanup_dfs2(ctx: &mut SourceCtx, status: Dfs2SessionStatus) {
             session.base_url, session.session_id, session.res_id
         );
         let started = std::time::Instant::now();
-        if let Err(err) = end_dfs2_session(session_api, payload, Some(status)).await {
+        if let Err(err) = end_dfs2_session(session_api, payload, status).await {
             tracing::warn!(
                 "end dfs2 session failed after {:?}: {err}",
                 started.elapsed()

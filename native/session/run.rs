@@ -264,11 +264,6 @@ fn runtime_name(tag: &str) -> &str {
     }
 }
 
-struct DownloadOpError {
-    error: anyhow::Error,
-    decode_failure: bool,
-}
-
 async fn run_download_op(
     mgr: &ManagedElevate,
     elevate: bool,
@@ -276,7 +271,7 @@ async fn run_download_op(
     ctx: &SourceCtx,
     mode: Option<&str>,
     on_progress: ProgressNotify,
-) -> Result<(IpcResult, Option<InsightItem>), DownloadOpError> {
+) -> anyhow::Result<(IpcResult, Option<InsightItem>)> {
     let insights = ctx.insight_sink();
     let mode_owned = mode.map(str::to_owned);
     let on_progress = progress_notify(move |p| {
@@ -297,11 +292,7 @@ async fn run_download_op(
         }
         Err(ta) => {
             collect_insight(ctx, ta.insight, mode);
-            let decode_failure = crate::utils::error::is_decode_failure(&ta.error);
-            Err(DownloadOpError {
-                error: ta.error,
-                decode_failure,
-            })
+            Err(ta.error)
         }
     }
 }
@@ -2432,7 +2423,7 @@ async fn install_files(
                         staging,
                         mgr,
                         0,
-                        Some(handle.clone()),
+                        handle.clone(),
                     )
                     .await
                 }
@@ -2468,13 +2459,15 @@ async fn install_files(
                                     settings,
                                     hash_key,
                                     files,
-                                    &merged.failed,
+                                    MergedFallback::PartialFailures {
+                                        failed: merged.failed,
+                                        merged_used,
+                                    },
                                     source_ctx,
                                     staging,
                                     mgr,
                                     &handle,
                                     &has_error,
-                                    Some(merged_used),
                                 )
                                 .await;
                             }
@@ -2486,24 +2479,19 @@ async fn install_files(
                             // once with zero retries deducted
                             Err(err) if crate::dfs::is_range_not_satisfiable(&err) => {
                                 tracing::warn!("merged range not satisfiable, fallback: {err:#}");
-                                let all: Vec<FailedChunk> = (0..files.len())
-                                    .map(|index| FailedChunk {
-                                        index,
-                                        decode_failure: false,
-                                        error: None,
-                                    })
-                                    .collect();
                                 break fallback_merged_files(
                                     settings,
                                     hash_key,
                                     files,
-                                    &all,
+                                    MergedFallback::RangeNotSatisfiable {
+                                        members: (0..files.len()).collect(),
+                                        merged_used: 0,
+                                    },
                                     source_ctx,
                                     staging,
                                     mgr,
                                     &handle,
                                     &has_error,
-                                    None,
                                 )
                                 .await;
                             }
@@ -2579,18 +2567,8 @@ fn collect_ops<T>(results: impl IntoIterator<Item = anyhow::Result<T>>) -> anyho
     }
 }
 
-fn is_fatal_local_err(err: &anyhow::Error) -> bool {
-    matches!(
-        extract(err),
-        Extracted::Coded(c)
-            if matches!(
-                c.code,
-                DISK_FULL
-                    | crate::utils::code::FILE_IN_USE
-                    | FILE_IO_FAILED
-                    | crate::utils::code::PERMISSION_DENIED
-            )
-    )
+fn is_hash_mismatch(err: &anyhow::Error) -> bool {
+    matches!(extract(err), Extracted::Coded(c) if c.code == crate::utils::code::HASH_MISMATCH)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2601,70 +2579,108 @@ enum SourceSelection {
     WholeOnline,
 }
 
+enum MergedFallback {
+    RangeNotSatisfiable {
+        members: Vec<usize>,
+        merged_used: u8,
+    },
+    PartialFailures {
+        failed: Vec<(usize, anyhow::Error)>,
+        merged_used: u8,
+    },
+}
+
 #[allow(clippy::too_many_arguments)] // independent session values; a context struct would not change the call
 async fn fallback_merged_files(
     settings: &Settings,
     hash_key: HashKey,
     files: &[FilePos],
-    failed: &[FailedChunk],
+    fallback: MergedFallback,
     source_ctx: &SourceCtx,
     staging: &Staging,
     mgr: &ManagedElevate,
     handle: &ProgressHandle,
     has_error: &AtomicBool,
-    merged_used: Option<u8>,
 ) -> anyhow::Result<IpcOperation> {
     let max_retries = source_ctx.policy.max_retries;
     let mut last = None;
-    for chunk in failed {
-        if has_error.load(Ordering::Relaxed) {
-            return Err(Cancelled.into());
-        }
-        let Some(file) = files.get(chunk.index) else {
-            continue;
-        };
-        if let Some(err) = &chunk.error {
-            if is_cancelled(err) || is_fatal_local_err(err) {
-                return Err(anyhow::anyhow!("{err:#}"));
-            }
-        }
-        let initial_used = match merged_used {
-            // ERR_RANGE_NOT_SATISFIABLE: members' first request, do not deduct N.
-            None => 0,
-            // Patch decode-side failure -> whole file is a source switch, does not count against N.
-            Some(_) if file.patch.is_some() && chunk.decode_failure => 0,
-            // Inherit merged group's used count and deduct 1.
-            Some(used) => {
-                let next = used.saturating_add(1);
-                if next > max_retries {
-                    let err = chunk
-                        .error
-                        .as_ref()
-                        .map(|e| anyhow::anyhow!("{e:#}"))
-                        .unwrap_or_else(|| anyhow::anyhow!("merged member retry budget exhausted"));
-                    return Err(attach_download(err, Some(&file.item.file_name), None));
+    match fallback {
+        MergedFallback::RangeNotSatisfiable {
+            members,
+            merged_used,
+        } => {
+            for index in members {
+                if has_error.load(Ordering::Relaxed) {
+                    return Err(Cancelled.into());
                 }
-                next
+                let Some(file) = files.get(index) else {
+                    continue;
+                };
+                // dfs2_ranges declares only a member's whole file
+                let plan = FilePlan {
+                    item: file.item.clone(),
+                    source: FileSource::Whole,
+                };
+                last = Some(
+                    install_one(
+                        settings,
+                        &plan,
+                        hash_key,
+                        source_ctx,
+                        staging,
+                        mgr,
+                        merged_used,
+                        handle.only(index),
+                    )
+                    .await?,
+                );
             }
-        };
-        // dfs2_ranges declares only a member's whole file
-        let plan = FilePlan {
-            item: file.item.clone(),
-            source: FileSource::Whole,
-        };
-        last = Some(
-            install_one(
-                settings,
-                &plan,
-                hash_key,
-                source_ctx,
-                staging,
-                mgr,
-                initial_used,
-                Some(handle.only(chunk.index)),
-            )
-            .await?,
-        );
+        }
+        MergedFallback::PartialFailures {
+            failed,
+            merged_used,
+        } => {
+            for (index, err) in failed {
+                if has_error.load(Ordering::Relaxed) {
+                    return Err(Cancelled.into());
+                }
+                let Some(file) = files.get(index) else {
+                    continue;
+                };
+                if is_cancelled(&err) || crate::utils::code::is_fatal_local(&err) {
+                    return Err(err);
+                }
+                let initial_used = if file.patch.is_some() && is_hash_mismatch(&err) {
+                    // Patch decode-side failure -> whole file is a source switch, does not count against N.
+                    0
+                } else {
+                    // Inherit merged group's used count and deduct 1.
+                    let next = merged_used.saturating_add(1);
+                    if next > max_retries {
+                        return Err(attach_download(err, Some(&file.item.file_name), None));
+                    }
+                    next
+                };
+                // dfs2_ranges declares only a member's whole file
+                let plan = FilePlan {
+                    item: file.item.clone(),
+                    source: FileSource::Whole,
+                };
+                last = Some(
+                    install_one(
+                        settings,
+                        &plan,
+                        hash_key,
+                        source_ctx,
+                        staging,
+                        mgr,
+                        initial_used,
+                        handle.only(index),
+                    )
+                    .await?,
+                );
+            }
+        }
     }
     last.ok_or_else(|| Cancelled.into())
 }
@@ -2678,7 +2694,7 @@ async fn install_one(
     staging: &Staging,
     mgr: &ManagedElevate,
     initial_used: u8,
-    handle: Option<ProgressHandle>,
+    handle: ProgressHandle,
 ) -> anyhow::Result<IpcOperation> {
     let item = &plan.item;
     let file_name = item.file_name.clone();
@@ -2731,9 +2747,7 @@ async fn install_one(
             first_op = Some(ipc.clone());
         }
 
-        if let Some(handle) = &handle {
-            handle.prepare(&ipc);
-        }
+        handle.prepare(&ipc);
         let mode = mode_from_op(&ipc);
         let ran_patch = matches!(
             &ipc,
@@ -2750,27 +2764,15 @@ async fn install_one(
             })
         );
 
-        let result = if let Some(handle) = handle.clone() {
-            run_download_op(
-                mgr,
-                settings.elevate,
-                IpcOperation::Download(handle.job.clone(), Box::new(ipc)),
-                source_ctx,
-                mode,
-                handle.callback(),
-            )
-            .await
-        } else {
-            run_download_op(
-                mgr,
-                settings.elevate,
-                ipc,
-                source_ctx,
-                mode,
-                progress_noop(),
-            )
-            .await
-        };
+        let result = run_download_op(
+            mgr,
+            settings.elevate,
+            IpcOperation::Download(handle.job.clone(), Box::new(ipc)),
+            source_ctx,
+            mode,
+            handle.callback(),
+        )
+        .await;
         match result {
             Ok((_, insight)) => {
                 log_task(
@@ -2783,18 +2785,15 @@ async fn install_one(
                 );
                 return Ok(first_op.unwrap());
             }
-            Err(DownloadOpError {
-                error,
-                decode_failure,
-            }) => {
-                if is_cancelled(&error) || is_fatal_local_err(&error) {
+            Err(error) => {
+                if is_cancelled(&error) || crate::utils::code::is_fatal_local(&error) {
                     return Err(error);
                 }
                 // Source switches do not count against N and slice normally per Policy:
                 // - Patch / Hybrid: switch to whole file ONCE only on decode-side failure (even if N = 0).
                 // - Embedded: switch to online whole file ONCE if online & range-serving.
                 let switch_to_whole = selection == SourceSelection::Planned
-                    && ((ran_patch && decode_failure)
+                    && ((ran_patch && is_hash_mismatch(&error))
                         || (ran_embedded
                             && !source_ctx.local_package()
                             && source_ctx.serves_ranges()));
@@ -2820,16 +2819,9 @@ async fn install_one(
     }
 }
 
-#[derive(Debug)]
-struct FailedChunk {
-    index: usize,
-    decode_failure: bool,
-    error: Option<anyhow::Error>,
-}
-
 struct MergedResult {
     op: IpcOperation,
-    failed: Vec<FailedChunk>,
+    failed: Vec<(usize, anyhow::Error)>,
 }
 
 #[allow(clippy::too_many_arguments)] // independent session values; a context struct would not change the call
@@ -2887,8 +2879,7 @@ async fn install_merged(
         Some(mode),
         handle.callback(),
     )
-    .await
-    .map_err(|e| e.error)?;
+    .await?;
     let IpcResult::InstallMultichunkStream(multi) = value else {
         bail!("IPC_SHAPE_ERR");
     };
@@ -2924,16 +2915,12 @@ async fn install_merged(
 /// 不能落到逐个重试。
 fn failed_chunks(
     results: &[Result<usize, crate::ipc::IpcError>],
-) -> anyhow::Result<Vec<FailedChunk>> {
+) -> anyhow::Result<Vec<(usize, anyhow::Error)>> {
     let mut failed = Vec::new();
     for (i, res) in results.iter().enumerate() {
         match res {
             Err(err) if err.cancelled => return Err(Cancelled.into()),
-            Err(err) => failed.push(FailedChunk {
-                index: i,
-                decode_failure: err.decode_failure,
-                error: Some(err.clone().into_ta().error),
-            }),
+            Err(err) => failed.push((i, err.clone().into_ta().error)),
             Ok(_) => {}
         }
     }
@@ -4139,13 +4126,12 @@ mod tests {
             insight: None,
             network: None,
             local_io: None,
-            decode_failure: false,
         };
         assert_eq!(
             failed_chunks(&[Ok(1), Err(chunk_err(false)), Ok(2)])
                 .unwrap()
                 .iter()
-                .map(|c| c.index)
+                .map(|(i, _)| *i)
                 .collect::<Vec<_>>(),
             vec![1]
         );
@@ -5044,7 +5030,7 @@ mod tests {
                     &staging,
                     &mgr,
                     0,
-                    Some(handle),
+                    handle,
                 ));
                 let outcome = loop {
                     tokio::select! {
@@ -5246,27 +5232,31 @@ mod tests {
             } else {
                 &[0, 1, 2]
             };
-            let failed: Vec<FailedChunk> = failed_indices
-                .iter()
-                .map(|&index| FailedChunk {
-                    index,
-                    decode_failure: false,
-                    error: None,
-                })
-                .collect();
+            let fallback = match merged_used {
+                Some(used) => MergedFallback::PartialFailures {
+                    failed: failed_indices
+                        .iter()
+                        .map(|&index| (index, anyhow::anyhow!("member failed")))
+                        .collect(),
+                    merged_used: used,
+                },
+                None => MergedFallback::RangeNotSatisfiable {
+                    members: failed_indices.to_vec(),
+                    merged_used: 0,
+                },
+            };
 
             let mut resolving = Box::pin(resolve_in_windows(&mgr, &ctx));
             let mut work = Box::pin(fallback_merged_files(
                 &settings,
                 HashKey::Md5,
                 &file_positions,
-                &failed,
+                fallback,
                 &ctx,
                 &staging,
                 &mgr,
                 &handle,
                 &has_error,
-                merged_used,
             ));
             let res = loop {
                 tokio::select! {

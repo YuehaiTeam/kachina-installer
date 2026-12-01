@@ -53,7 +53,6 @@ fn retired_error() -> IpcError {
         insight: None,
         network: None,
         local_io: None,
-        decode_failure: false,
     }
 }
 
@@ -67,7 +66,6 @@ pub fn disconnect_error() -> IpcError {
         insight: None,
         network: None,
         local_io: None,
-        decode_failure: false,
     }
 }
 
