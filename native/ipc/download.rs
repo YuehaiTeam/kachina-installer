@@ -110,16 +110,13 @@ impl Session {
         }
     }
 
-    pub fn record_completed_part(&self, bytes: u64, net_wait: Duration, wall_elapsed: Duration) {
-        if bytes < COMPLETED_PART_MIN_BYTES && net_wait < COMPLETED_PART_MIN_WAIT {
+    pub fn record_completed_part(&self, bytes: u64, net_wait: Duration) {
+        if net_wait.is_zero()
+            || (bytes < COMPLETED_PART_MIN_BYTES && net_wait < COMPLETED_PART_MIN_WAIT)
+        {
             return;
         }
-        let secs = if !net_wait.is_zero() {
-            net_wait.as_secs_f64()
-        } else {
-            wall_elapsed.max(Duration::from_millis(1)).as_secs_f64()
-        };
-        let bps = (bytes as f64 / secs).round() as u64;
+        let bps = (bytes as f64 / net_wait.as_secs_f64()).round() as u64;
         let mut speeds = self.completed_speeds.lock().unwrap();
         let pos = speeds.partition_point(|&v| v < bps);
         speeds.insert(pos, bps);
@@ -502,23 +499,47 @@ fn record_open_result(
     }
 }
 
+/// Opens one resolved range after taking a concurrency slot, marking
+/// `state.requested[index]` once the slot is acquired and the job is still live.
+async fn open_resolved_part(
+    offset: u64,
+    len: u64,
+    allow_too_slow: bool,
+    state: &Arc<Mutex<PartRunState>>,
+    index: usize,
+) -> anyhow::Result<(PartReader, u64, Arc<Mutex<crate::dfs::InsightItem>>)> {
+    let reading = super::network::Reading::begin();
+    let permit = request().await?;
+    if CURRENT.with(|c| c.stop.is_cancelled()) {
+        return Err(crate::utils::code::Cancelled.into());
+    }
+    state.lock().unwrap().requested[index] = true;
+    let url = resolve(offset, len).await?;
+    let opened = crate::fs::open_http_stream(
+        &url,
+        usize::try_from(offset)?,
+        usize::try_from(len)?,
+        None,
+        reading,
+        permit,
+        allow_too_slow,
+    )
+    .await;
+    record_open_result(opened)
+}
+
 /// Opens one part (either a resolved range or a direct URL) and records its
 /// request in `ctx.insights`.
 async fn open_part_spec(
     spec: &StreamSpec,
     index: usize,
     allow_too_slow: bool,
+    state: &Arc<Mutex<PartRunState>>,
 ) -> anyhow::Result<(PartReader, u64, Arc<Mutex<crate::dfs::InsightItem>>)> {
-    let opened = match spec {
+    match spec {
         StreamSpec::Sliced(parts) => {
             let (offset, len) = parts[index];
-            crate::fs::create_resolved_stream(
-                usize::try_from(offset)?,
-                usize::try_from(len)?,
-                None,
-                allow_too_slow,
-            )
-            .await
+            open_resolved_part(offset, len, allow_too_slow, state, index).await
         }
         StreamSpec::Url {
             url,
@@ -526,17 +547,25 @@ async fn open_part_spec(
             size,
             request_range,
         } => {
-            crate::fs::create_http_stream_with_health(
+            let reading = super::network::Reading::begin();
+            let permit = request().await?;
+            if CURRENT.with(|c| c.stop.is_cancelled()) {
+                return Err(crate::utils::code::Cancelled.into());
+            }
+            state.lock().unwrap().requested[index] = true;
+            let opened = crate::fs::open_http_stream(
                 url,
                 *offset,
                 *size,
                 request_range.as_deref(),
+                reading,
+                permit,
                 allow_too_slow,
             )
-            .await
+            .await;
+            record_open_result(opened)
         }
-    };
-    record_open_result(opened)
+    }
 }
 
 fn local_error(error: std::io::Error) -> anyhow::Error {
@@ -562,27 +591,24 @@ async fn prefetch(
     let temp = super::install_file::TemporaryFile(
         std::path::Path::new(&dir).join(format!("{}.part", uuid::Uuid::new_v4())),
     );
-    let offset = usize::try_from(offset)?;
-    let len = usize::try_from(len)?;
     loop {
         let mut file = tokio::fs::File::create(temp.path())
             .await
             .map_err(local_error)?;
         let allow_too_slow = used < max_retries;
-        let opened = record_open_result(
-            crate::fs::create_resolved_stream(offset, len, None, allow_too_slow).await,
-        );
-        let (mut reader, _, insight) = match opened {
-            Ok(opened) => {
-                state.lock().unwrap().requested[index] = true;
-                opened
-            }
-            Err(err) if try_consume_retry(&state, index, &mut used, max_retries, &err, &stop) => {
-                tracing::debug!("prefetch part {index} open retry {used}/{max_retries}: {err:#}");
-                continue;
-            }
-            Err(err) => return Err(err),
-        };
+        let (mut reader, _, insight) =
+            match open_resolved_part(offset, len, allow_too_slow, &state, index).await {
+                Ok(opened) => opened,
+                Err(err)
+                    if try_consume_retry(&state, index, &mut used, max_retries, &err, &stop) =>
+                {
+                    tracing::debug!(
+                        "prefetch part {index} open retry {used}/{max_retries}: {err:#}"
+                    );
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
         let mut buffer = vec![0; 64 * 1024];
         let outcome = loop {
             match reader.read(&mut buffer).await {
@@ -733,11 +759,8 @@ pub(super) fn stream_parts(
                 'part: loop {
                     let allow_too_slow = used < max_retries;
                     let (mut reader, length, insight) =
-                        match open_part_spec(&spec, index, allow_too_slow).await {
-                            Ok(opened) => {
-                                state.lock().unwrap().requested[index] = true;
-                                opened
-                            }
+                        match open_part_spec(&spec, index, allow_too_slow, &state).await {
+                            Ok(opened) => opened,
                             Err(err)
                                 if try_consume_retry(
                                     &state,
@@ -1389,24 +1412,12 @@ mod tests {
         assert!((s.reference_speed() - expected_fair).abs() < 1.0);
 
         // Tiny fast part (< 1 MiB and < 2s) must NOT enter completed median
-        s.record_completed_part(
-            100 * 1024,
-            Duration::from_millis(500),
-            Duration::from_millis(500),
-        );
+        s.record_completed_part(100 * 1024, Duration::from_millis(500));
         assert!((s.reference_speed() - expected_fair).abs() < 1.0);
 
         // Qualified completed parts: 2 MiB in 1s (2 MiB/s) and 4 MiB in 1s (4 MiB/s) -> median 3 MiB/s
-        s.record_completed_part(
-            2 * 1024 * 1024,
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-        );
-        s.record_completed_part(
-            4 * 1024 * 1024,
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-        );
+        s.record_completed_part(2 * 1024 * 1024, Duration::from_secs(1));
+        s.record_completed_part(4 * 1024 * 1024, Duration::from_secs(1));
         // Even after fast active stream finishes leaving only the slow 200 KiB/s stream,
         // completed median (3 MiB/s) keeps `ref` from collapsing.
         drop(g1);

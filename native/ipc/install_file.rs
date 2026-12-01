@@ -748,6 +748,29 @@ fn is_hash_mismatch(err: &anyhow::Error) -> bool {
     matches!(extract(err), Extracted::Coded(c) if c.code == HASH_MISMATCH)
 }
 
+fn is_short_body(err: &anyhow::Error) -> bool {
+    crate::utils::net_failure::find(err.as_ref()).is_some_and(|f| f.tag == "NET_SHORT_BODY")
+}
+
+/// Charges 1 retry to every part requested during the failed attempt and
+/// returns whether all parts remain within the `1 + max_retries` budget.
+fn consume_attempt_retry(
+    part_used: &mut Vec<u8>,
+    outcome: super::download::PartAttemptOutcome,
+    max_retries: Option<u8>,
+) -> bool {
+    *part_used = outcome.used;
+    for (u, &req) in part_used.iter_mut().zip(&outcome.requested) {
+        if req {
+            *u = u.saturating_add(1);
+        }
+    }
+    let session_stopped = super::download::CURRENT
+        .try_with(|c| c.stop.is_cancelled())
+        .unwrap_or(false);
+    max_retries.is_some_and(|n| !session_stopped && part_used.iter().all(|&u| u <= n))
+}
+
 pub async fn ipc_install_file(
     args: InstallFileArgs,
     notify: ProgressNotify,
@@ -803,30 +826,18 @@ pub async fn ipc_install_file(
                             return Err(ta_err);
                         }
                         if let Some(outcome) = outcome {
-                            if !is_hash_mismatch(&ta_err.error) {
+                            if !is_hash_mismatch(&ta_err.error) && !is_short_body(&ta_err.error) {
                                 return Err(ta_err);
                             }
-                            // Decode-side failure: restart whole file from scratch,
-                            // deducting 1 only from parts that were already requested.
-                            part_used = outcome.used;
-                            for (u, &req) in part_used.iter_mut().zip(&outcome.requested) {
-                                if req {
-                                    *u = u.saturating_add(1);
-                                }
-                            }
-                            let session_stopped = super::download::CURRENT
-                                .try_with(|c| c.stop.is_cancelled())
-                                .unwrap_or(false);
-                            if let Some(n) = max_retries {
-                                if !session_stopped && part_used.iter().all(|&u| u <= n) {
-                                    tracing::warn!(
-                                        "decode-side failure on {}, retrying whole file (part_used={:?}, max={n}): {:#}",
-                                        args.target,
-                                        part_used,
-                                        ta_err.error
-                                    );
-                                    continue;
-                                }
+                            if consume_attempt_retry(&mut part_used, outcome, max_retries) {
+                                tracing::warn!(
+                                    "attempt failure on {}, retrying whole file (part_used={:?}, max={:?}): {:#}",
+                                    args.target,
+                                    part_used,
+                                    max_retries,
+                                    ta_err.error
+                                );
+                                continue;
                             }
                             return Err(ta_err);
                         }
@@ -836,38 +847,72 @@ pub async fn ipc_install_file(
             }
         }
         InstallFileMode::Patch { source, diff_size } => {
-            reporter.segment();
+            let max_retries = super::download::CURRENT
+                .try_with(|c| c.session.max_retries)
+                .ok();
             let part_count = source.part_count();
-            let (diff, parts, attempt) =
-                open_input_with_budget(&source, vec![args.initial_used; part_count]).await?;
-            let (job_args, job_target, job_reporter) =
-                (args.clone(), target.clone(), reporter.clone());
-            let res = run_blocking(&target, move |cancelled| {
-                let (mut old, old_size) = open_old(&job_args)?;
-                write_patched(
-                    &mut old,
-                    old_size,
-                    diff,
-                    diff_size,
-                    &job_args,
-                    &job_target,
-                    &job_reporter,
-                    cancelled,
-                )
-            })
-            .await;
-            match res {
-                Ok(()) => {
-                    if let Some(attempt) = attempt {
-                        attempt.finish(true).await?;
-                    }
-                    diff_size
+            if part_count > 0 && max_retries.is_some_and(|n| args.initial_used > n) {
+                return Err(anyhow::anyhow!("part retry budget exhausted").into());
+            }
+            let mut part_used = vec![args.initial_used; part_count];
+            let mut first_attempt = true;
+            loop {
+                if first_attempt {
+                    reporter.segment();
+                    first_attempt = false;
+                } else {
+                    reporter.reset();
                 }
-                Err(err) => {
-                    if let Some(attempt) = attempt {
-                        attempt.finish(false).await?;
+                let (diff, parts, attempt) =
+                    open_input_with_budget(&source, part_used.clone()).await?;
+                let (job_args, job_target, job_reporter) =
+                    (args.clone(), target.clone(), reporter.clone());
+                let res = run_blocking(&target, move |cancelled| {
+                    let (mut old, old_size) = open_old(&job_args)?;
+                    write_patched(
+                        &mut old,
+                        old_size,
+                        diff,
+                        diff_size,
+                        &job_args,
+                        &job_target,
+                        &job_reporter,
+                        cancelled,
+                    )
+                })
+                .await;
+                match res {
+                    Ok(()) => {
+                        if let Some(attempt) = attempt {
+                            attempt.finish(true).await?;
+                        }
+                        break diff_size;
                     }
-                    return Err(fail_parts(err, &parts));
+                    Err(err) => {
+                        let outcome = match attempt {
+                            Some(attempt) => Some(attempt.finish(false).await?),
+                            None => None,
+                        };
+                        let ta_err = fail_parts(err, &parts);
+                        if !is_fatal_local_or_cancel(&ta_err.error)
+                            && !is_hash_mismatch(&ta_err.error)
+                            && is_short_body(&ta_err.error)
+                        {
+                            if let Some(outcome) = outcome {
+                                if consume_attempt_retry(&mut part_used, outcome, max_retries) {
+                                    tracing::warn!(
+                                        "short patch body on {}, retrying patch (part_used={:?}, max={:?}): {:#}",
+                                        args.target,
+                                        part_used,
+                                        max_retries,
+                                        ta_err.error
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
+                        return Err(ta_err);
+                    }
                 }
             }
         }
@@ -935,39 +980,85 @@ pub async fn ipc_install_file(
             };
 
             // the diff request starts only once the base is ready
-            reporter.segment();
+            let max_retries = super::download::CURRENT
+                .try_with(|c| c.session.max_retries)
+                .ok();
             let diff_parts = diff.part_count();
-            let (diff, parts, diff_attempt) =
-                open_input_with_budget(&diff, vec![args.initial_used; diff_parts]).await?;
-            let (job_args, job_target, job_reporter) =
-                (args.clone(), target.clone(), reporter.clone());
-            let patch_res = run_blocking(&target, move |cancelled| {
-                let mut base_file = base_file;
-                write_patched(
-                    &mut base_file,
-                    base_len,
-                    diff,
-                    diff_size,
-                    &job_args,
-                    &job_target,
-                    &job_reporter,
-                    cancelled,
-                )
-            })
-            .await;
-            match patch_res {
-                Ok(()) => {
-                    if let Some(attempt) = diff_attempt {
-                        attempt.finish(true).await?;
-                    }
-                    drop(base);
-                    diff_size
+            if diff_parts > 0 && max_retries.is_some_and(|n| args.initial_used > n) {
+                return Err(anyhow::anyhow!("part retry budget exhausted").into());
+            }
+            let mut part_used = vec![args.initial_used; diff_parts];
+            let mut first_attempt = true;
+            loop {
+                if first_attempt {
+                    reporter.segment();
+                    first_attempt = false;
+                } else {
+                    reporter.reset();
                 }
-                Err(err) => {
-                    if let Some(attempt) = diff_attempt {
-                        attempt.finish(false).await?;
+                let (diff_input, parts, diff_attempt) =
+                    open_input_with_budget(&diff, part_used.clone()).await?;
+                let mut old_handle = base_file.try_clone().map_err(|e| {
+                    let code = code_for_local_io(&e);
+                    anyhow::Error::new(e)
+                        .context("OPEN_TARGET_ERR")
+                        .attach(code)
+                })?;
+                let (job_args, job_target, job_reporter) =
+                    (args.clone(), target.clone(), reporter.clone());
+                let patch_res = run_blocking(&target, move |cancelled| {
+                    old_handle
+                        .rewind()
+                        .context("OPEN_TARGET_ERR")
+                        .attach(FILE_IO_FAILED)?;
+                    write_patched(
+                        &mut old_handle,
+                        base_len,
+                        diff_input,
+                        diff_size,
+                        &job_args,
+                        &job_target,
+                        &job_reporter,
+                        cancelled,
+                    )
+                })
+                .await;
+                match patch_res {
+                    Ok(()) => {
+                        if let Some(attempt) = diff_attempt {
+                            attempt.finish(true).await?;
+                        }
+                        drop(base_file);
+                        drop(base);
+                        break diff_size;
                     }
-                    return Err(fail_parts(err, &parts));
+                    Err(err) => {
+                        let outcome = match diff_attempt {
+                            Some(attempt) => Some(attempt.finish(false).await?),
+                            None => None,
+                        };
+                        let ta_err = fail_parts(err, &parts);
+                        if !is_fatal_local_or_cancel(&ta_err.error)
+                            && !is_hash_mismatch(&ta_err.error)
+                            && is_short_body(&ta_err.error)
+                        {
+                            if let Some(outcome) = outcome {
+                                if consume_attempt_retry(&mut part_used, outcome, max_retries) {
+                                    tracing::warn!(
+                                        "short hybrid patch body on {}, retrying diff (part_used={:?}, max={:?}): {:#}",
+                                        args.target,
+                                        part_used,
+                                        max_retries,
+                                        ta_err.error
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
+                        drop(base_file);
+                        drop(base);
+                        return Err(ta_err);
+                    }
                 }
             }
         }
