@@ -38,7 +38,7 @@ jobs:
           $tag = git describe --tags --abbrev=0 2>$null
           if (-not $tag) { $tag = "0.0.0" }
           $TAG = $tag -replace '^v', ''
-          $PKGVER = "r$(git rev-list --count HEAD).$(git rev-parse --short HEAD)"
+          $PKGVER = "r$(git rev-list --count HEAD).g$(git rev-parse --short HEAD)"
           $cstTimeZone = [System.TimeZoneInfo]::FindSystemTimeZoneById("China Standard Time")
           $utcNow = [System.DateTime]::UtcNow
           $cstTime = [System.TimeZoneInfo]::ConvertTimeFromUtc($utcNow, $cstTimeZone)
