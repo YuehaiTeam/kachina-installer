@@ -799,7 +799,7 @@ dependencies = [
 [[package]]
 name = "editpe"
 version = "0.2.4"
-source = "git+https://github.com/xytoki/editpe.git#beefb238dde9e13bbfa5108777024be110d5699a"
+source = "git+https://github.com/xytoki/editpe.git#b743ef117a0f80b0d3dd9bc4e0485bc83cc49b30"
 dependencies = [
  "debug-ignore",
  "foldhash 0.2.0",
