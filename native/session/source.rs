@@ -543,10 +543,7 @@ async fn fetch_dfs2_metadata(api_url: &str, ctx: &mut SourceCtx) -> anyhow::Resu
     // an unsignable merge then falls back to whole files instead.
     if let Some(hint) = data.metadata.data_split_hint.clone() {
         if let Some(data_end) = data_end {
-            ctx.merge_windows = Some(crate::session::download_plan::windows(
-                &hint,
-                u64::from(data_end),
-            ));
+            ctx.merge_windows = Some(crate::session::download_plan::windows(&hint, data_end));
         }
     }
     tracing::info!(
@@ -1102,10 +1099,7 @@ fn apply_plugin_metadata(ctx: &mut SourceCtx, data: String) -> anyhow::Result<Re
     }
     ctx.installer_end = data.installer_end as usize;
     if let (Some(hint), Some(data_end)) = (data.metadata.data_split_hint.clone(), data_end) {
-        ctx.merge_windows = Some(crate::session::download_plan::windows(
-            &hint,
-            u64::from(data_end),
-        ));
+        ctx.merge_windows = Some(crate::session::download_plan::windows(&hint, data_end));
     }
     Ok(data.metadata)
 }

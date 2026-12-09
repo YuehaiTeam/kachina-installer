@@ -1585,6 +1585,7 @@ dependencies = [
  "tokio",
  "twox-hash",
  "uuid",
+ "zstd",
 ]
 
 [[package]]

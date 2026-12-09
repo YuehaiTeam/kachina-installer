@@ -7,6 +7,7 @@ mod extract;
 mod gen;
 mod local;
 mod metadata;
+mod old_version;
 mod pack;
 mod pe_res;
 // 与安装器、sfx 共用，各二进制只用到其中一部分

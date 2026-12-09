@@ -1101,7 +1101,7 @@ mod tests {
                 .map(|&(start, _)| {
                     run.insights
                         .iter()
-                        .find(|i| i.range.first().is_some_and(|r| u64::from(r.0) == start))
+                        .find(|i| i.range.first().is_some_and(|r| r.0 == start))
                         .and_then(|i| i.error.clone())
                 })
                 .collect()

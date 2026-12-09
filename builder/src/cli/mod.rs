@@ -22,6 +22,10 @@ pub struct PackArgs {
     /// 裸安装器 exe 路径；缺省从自身拼接的 bundle 提取，只有未拼接的裸 builder 才需要显式指定
     #[clap(long, short = 'b')]
     pub base: Option<PathBuf>,
+    /// 单个小文件合并窗口的上限（MiB），即 `split` 产出的单个合并 cas 块上限；
+    /// 大文件独立成块不拆分。设为部署 CDN 的单文件限制
+    #[clap(long, default_value = "480")]
+    pub max_window_mib: u64,
 }
 
 #[derive(Debug, Clone, clap::Args)]
@@ -36,6 +40,7 @@ pub struct GenArgs {
     pub repo: String,
     #[clap(long, short = 't')]
     pub tag: String,
+    /// 旧版本文件的目录，或一个旧安装包；安装包同时提供可复用的压缩帧
     #[clap(long, short = 'd')]
     pub diff_vers: Option<Vec<String>>,
     #[clap(long, short = 'x')]

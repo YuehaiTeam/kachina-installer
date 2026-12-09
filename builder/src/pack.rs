@@ -6,8 +6,8 @@ use twox_hash::XxHash3_128;
 
 use crate::pack_format::embedded_name::{check_index_name, check_tlv_name, EmbeddedNameError};
 use crate::pack_format::{
-    clear_layout, get_header_size, preferred_file_hash, CLEAR_LAYOUT_HEAD_LEN, LAYOUT_MARKER,
-    TLV_MAGIC,
+    get_header_size, normalize_installer_head, preferred_file_hash, strip_pe_signature,
+    CLEAR_LAYOUT_HEAD_LEN, LAYOUT_MARKER, TLV_MAGIC,
 };
 use crate::{
     cli::PackArgs,
@@ -27,9 +27,14 @@ pub struct PackConfig {
     pub image: Option<Vec<u8>>,
     pub files: Vec<PackFile>,
     pub icon_path: Option<PathBuf>,
+    /// 单个小文件合并窗口的上限（字节）：`split` 产出的单个合并 cas 块不超过它。
+    pub max_window: u64,
 }
 
 pub async fn pack_cli(args: PackArgs) -> Result<(), String> {
+    if args.max_window_mib == 0 {
+        return Err("--max-window-mib must be greater than 0".to_string());
+    }
     let base_bytes;
     let reader: Box<dyn tokio::io::AsyncRead + Unpin + Send> = if let Some(base) = &args.base {
         base_bytes = tokio::fs::read(base)
@@ -169,6 +174,7 @@ pub async fn pack_cli(args: PackArgs) -> Result<(), String> {
         image,
         files,
         icon_path: args.icon,
+        max_window: args.max_window_mib * 1024 * 1024,
     };
     validate_pack_names(&config).map_err(|err| err.to_string())?;
     // 先写到输出旁的临时文件，全部成功后 rename 覆盖目标：
@@ -264,6 +270,8 @@ pub async fn pack(
     drop(tmpfile);
     // remove tmp file
     tokio::fs::remove_file(tmppath).await.unwrap();
+    // editpe 重写资源后可能遗留旧 CheckSum、安全目录或尾部签名表，写出前统一剥离为干净无签名 PE。
+    strip_pe_signature(&mut base_data);
 
     // packing_info 为空时不参与分类排序（避免按 [0]..=[4] 打印时越界）。
     let packing_info_clone = config
@@ -284,7 +292,7 @@ pub async fn pack(
         println!("  Small patches: {}", packing_info[3].len());
         println!("  Large patches: {}", packing_info[4].len());
         if let Some(metadata) = config.metadata.as_mut() {
-            let hint = split_hint(&files, packing_info);
+            let hint = split_hint(&files, packing_info, config.max_window);
             println!("  Merge windows: {}", hint.len());
             metadata.data_split_hint = Some(hint);
         }
@@ -406,8 +414,7 @@ pub async fn pack(
     };
 
     if let Some(expected) = expected_installer.as_ref() {
-        if let (Some(img_hdr), Some(img_bytes)) =
-            (image_header.as_deref(), config.image.as_deref())
+        if let (Some(img_hdr), Some(img_bytes)) = (image_header.as_deref(), config.image.as_deref())
         {
             verify_installer_head(
                 &[&base_data, &config_header, config_bytes, img_hdr, img_bytes],
@@ -530,9 +537,9 @@ fn validate_pack_names(config: &PackConfig) -> Result<(), EmbeddedNameError> {
     Ok(())
 }
 
-/// 按客户端 `clear_layout` 相同口径校验安装包头区 `[0..installer_end]`：
-/// 先汇总各切片总长度核对 `size`，再将前 `CLEAR_LAYOUT_HEAD_LEN` 字节在栈上清零布局字段后
-/// 按需计算 `xxh`（小写 `{:x}`）与 `md5`（小写 hex）并比对。
+/// 按客户端 `normalize_installer_head` 相同口径校验安装包头区 `[0..installer_end]`：
+/// 先汇总各切片总长度核对 `size`，再将前 `CLEAR_LAYOUT_HEAD_LEN` 字节在栈上清零布局字段、
+/// PE `CheckSum` 与安全目录项后按需计算 `xxh`（小写 `{:x}`）与 `md5`（小写 hex）并比对。
 pub(crate) fn verify_installer_head(
     parts: &[&[u8]],
     expected: &InstallerInfo,
@@ -562,7 +569,7 @@ pub(crate) fn verify_installer_head(
             break;
         }
     }
-    clear_layout(&mut head[..head_len]);
+    normalize_installer_head(&mut head[..head_len]);
 
     let mut xxh = expected.xxh.is_some().then(XxHash3_128::new);
     let mut md5 = expected.md5.is_some().then(chksum_md5::MD5::new);
@@ -697,9 +704,6 @@ fn embed_metadata_bytes(mut metadata: RepoMetadata) -> Vec<u8> {
 /// 未变小文件 → 变化小文件 → 小补丁 → 大文件 → 大补丁。
 const BUCKET_ORDER: [usize; 5] = [1, 2, 3, 0, 4];
 
-/// 单段连续保留区的上限：超过 512 MiB 会顶到节点缓存上限，留余量切到 480 MiB。
-const SPLIT_HINT_SEGMENT_MAX: u64 = 480 * 1024 * 1024;
-
 fn get_file_pack_priority(
     file_name: &str,
     packing_info: Option<&Vec<Vec<String>>>,
@@ -724,8 +728,12 @@ fn get_file_pack_priority(
 /// 由落盘顺序算出 `data_split_hint`：小文件与小补丁桶（1、2、3）在包内物理
 /// 连续，允许跨块合并；大文件与大补丁各自独立，不能跨块。每个窗口从段首块
 /// 的 TLV 头起点量到段末块 payload 末尾，坐标以 data_end（\0META 结束位置、
-/// 即数据区起点）为 0，单段不超 `SPLIT_HINT_SEGMENT_MAX`。
-fn split_hint(files: &[PackFile], packing_info: &Vec<Vec<String>>) -> Vec<(u64, u64)> {
+/// 即数据区起点）为 0，单段不超 `max_window`。
+fn split_hint(
+    files: &[PackFile],
+    packing_info: &Vec<Vec<String>>,
+    max_window: u64,
+) -> Vec<(u64, u64)> {
     let mut windows = Vec::new();
     // 相对 data_end 的偏移：数据区第一块的 TLV 头起点为 0
     let mut pos = 0u64;
@@ -743,7 +751,7 @@ fn split_hint(files: &[PackFile], packing_info: &Vec<Vec<String>>) -> Vec<(u64, 
             }
             seg_len = 0;
         } else {
-            if open.is_none() || seg_len + span > SPLIT_HINT_SEGMENT_MAX {
+            if open.is_none() || seg_len + span > max_window {
                 if let Some(start) = open.take() {
                     windows.push((start, pos));
                 }
@@ -761,13 +769,50 @@ fn split_hint(files: &[PackFile], packing_info: &Vec<Vec<String>>) -> Vec<(u64, 
 }
 
 #[cfg(test)]
+pub(crate) mod test_pe {
+    const PE_AT: usize = 0x100;
+    const OPT_AT: usize = PE_AT + 24;
+    const DIRS_REL: usize = 112;
+    const OPT_SIZE: usize = DIRS_REL + 16 * 8;
+    const CERT_DIR_AT: usize = OPT_AT + DIRS_REL + 4 * 8;
+
+    /// 构造带 1 个节（`sections_end = 0x400`）的最小合法 PE32+ base，供签名态测试共用。
+    pub(crate) fn mock_pe32plus_base() -> Vec<u8> {
+        let mut base = vec![0u8; 0x400];
+        base[0..2].copy_from_slice(b"MZ");
+        base[0x3C..0x40].copy_from_slice(&(PE_AT as u32).to_le_bytes());
+        base[PE_AT..PE_AT + 4].copy_from_slice(b"PE\0\0");
+        base[PE_AT + 6..PE_AT + 8].copy_from_slice(&1u16.to_le_bytes());
+        base[PE_AT + 20..PE_AT + 22].copy_from_slice(&(OPT_SIZE as u16).to_le_bytes());
+        base[OPT_AT..OPT_AT + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        base[OPT_AT + DIRS_REL - 4..OPT_AT + DIRS_REL].copy_from_slice(&16u32.to_le_bytes());
+        let sec = OPT_AT + OPT_SIZE;
+        base[sec + 16..sec + 20].copy_from_slice(&0x100u32.to_le_bytes());
+        base[sec + 20..sec + 24].copy_from_slice(&0x300u32.to_le_bytes());
+        base
+    }
+
+    /// 模拟打包后 Authenticode 签名：写入非零 `CheckSum` 与 `SECURITY_DIR`，
+    /// 并在文件尾追加 8 字节对齐补零与 `cert_len` 字节的签名表，返回补零字节数。
+    pub(crate) fn mock_sign_pe(bytes: &mut Vec<u8>, checksum: u32, cert_len: usize) -> usize {
+        let pad = (8 - bytes.len() % 8) % 8;
+        bytes.extend(std::iter::repeat_n(0u8, pad));
+        let cert_at = bytes.len();
+        bytes.extend(std::iter::repeat_n(0x30u8, cert_len));
+        bytes[OPT_AT + 64..OPT_AT + 68].copy_from_slice(&checksum.to_le_bytes());
+        bytes[CERT_DIR_AT..CERT_DIR_AT + 4].copy_from_slice(&(cert_at as u32).to_le_bytes());
+        bytes[CERT_DIR_AT + 4..CERT_DIR_AT + 8].copy_from_slice(&(cert_len as u32).to_le_bytes());
+        pad
+    }
+}
+
+#[cfg(test)]
 mod tests {
-    use super::{
-        get_file_pack_priority, index_to_bin, split_hint, write_header, PackFile,
-        SPLIT_HINT_SEGMENT_MAX,
-    };
+    use super::{get_file_pack_priority, index_to_bin, split_hint, write_header, PackFile};
     use crate::pack_format::{embedded_name::INDEX_NAME_MAX, get_header_size, scan_embedded};
     use tokio::io::AsyncWriteExt;
+
+    const TEST_SEGMENT_MAX: u64 = 480 * 1024 * 1024;
 
     fn file(name: &str, size: usize) -> PackFile {
         PackFile {
@@ -809,10 +854,12 @@ mod tests {
             file("big.bin", 40),
             file("bigpatch.kpatch", 50),
         ];
-        let windows = split_hint(&files, &packing());
+        let windows = split_hint(&files, &packing(), TEST_SEGMENT_MAX);
         let small_span: u64 = ["a.txt", "b.txt", "patch.kpatch"]
             .iter()
-            .map(|n| get_header_size(n) as u64 + files.iter().find(|f| &f.name == n).unwrap().size as u64)
+            .map(|n| {
+                get_header_size(n) as u64 + files.iter().find(|f| &f.name == n).unwrap().size as u64
+            })
             .sum();
         assert_eq!(windows, vec![(0, small_span)]);
     }
@@ -826,14 +873,14 @@ mod tests {
             vec![],
             vec![],
         ];
-        let each = (SPLIT_HINT_SEGMENT_MAX / 2) as usize;
+        let each = (TEST_SEGMENT_MAX / 2) as usize;
         let files = vec![file("a.txt", each), file("b.txt", each)];
-        let windows = split_hint(&files, &packing);
+        let windows = split_hint(&files, &packing, TEST_SEGMENT_MAX);
         // 每段封顶 480 MiB：两个半段相邻但边界仍是切割点。
         assert_eq!(windows.len(), 2);
         assert_eq!(windows[0].1, windows[1].0);
-        assert!(windows[0].1 - windows[0].0 <= SPLIT_HINT_SEGMENT_MAX);
-        assert!(windows[1].1 - windows[1].0 <= SPLIT_HINT_SEGMENT_MAX);
+        assert!(windows[0].1 - windows[0].0 <= TEST_SEGMENT_MAX);
+        assert!(windows[1].1 - windows[1].0 <= TEST_SEGMENT_MAX);
     }
 
     #[test]
@@ -923,7 +970,7 @@ mod tests {
         use crate::utils::metadata::InstallerInfo;
         use twox_hash::XxHash3_128;
 
-        let mut head = vec![0x5Au8; 1024];
+        let mut head = vec![0x5Au8; CLEAR_LAYOUT_HEAD_LEN + 512];
         let layout = super::gen_index_header(0x1122_3344, 128, 64, 32, 16);
         head[64..64 + layout.len()].copy_from_slice(&layout);
 
@@ -939,15 +986,23 @@ mod tests {
             md5: Some(md5.clone()),
             xxh: Some(xxh.clone()),
         };
-        // 单切片与多切片（含跨越 512 字节清零窗口边界与空切片）结果完全一致
+        // 单切片与多切片（含跨越清零窗口边界与空切片）结果完全一致
         super::verify_installer_head(&[&head], &full).unwrap();
         super::verify_installer_head(
-            &[&head[..70], &[], &head[70..600], &head[600..]],
+            &[
+                &head[..70],
+                &[],
+                &head[70..CLEAR_LAYOUT_HEAD_LEN + 64],
+                &head[CLEAR_LAYOUT_HEAD_LEN + 64..],
+            ],
             &full,
         )
         .unwrap();
         super::verify_installer_head(
-            &[&head[..CLEAR_LAYOUT_HEAD_LEN], &head[CLEAR_LAYOUT_HEAD_LEN..]],
+            &[
+                &head[..CLEAR_LAYOUT_HEAD_LEN],
+                &head[CLEAR_LAYOUT_HEAD_LEN..],
+            ],
             &full,
         )
         .unwrap();
@@ -995,8 +1050,12 @@ mod tests {
             xxh: Some(xxh.clone()),
         };
         let err = super::verify_installer_head(&[&head], &bad_size).unwrap_err();
+        let expected_bad = (head.len() + 1).to_string();
+        let actual_len = head.len().to_string();
         assert!(
-            err.contains("size mismatch") && err.contains("1025") && err.contains("1024"),
+            err.contains("size mismatch")
+                && err.contains(&expected_bad)
+                && err.contains(&actual_len),
             "{err}"
         );
 
@@ -1063,6 +1122,7 @@ mod tests {
                 data_dir,
                 icon: None,
                 base: Some(base.to_path_buf()),
+                max_window_mib: 480,
             }
         }
 
@@ -1088,8 +1148,8 @@ mod tests {
 
         #[tokio::test]
         async fn pack_cli_enforces_installer_head_and_preserves_exempt_paths() {
-            let dir = std::env::temp_dir()
-                .join(format!("kachina-pack-check-{}", uuid::Uuid::new_v4()));
+            let dir =
+                std::env::temp_dir().join(format!("kachina-pack-check-{}", uuid::Uuid::new_v4()));
             let data_dir = dir.join("data");
             std::fs::create_dir_all(&data_dir).unwrap();
             let pe = sample_pe();
@@ -1197,8 +1257,14 @@ mod tests {
             ))
             .await
             .unwrap_err();
-            assert!(err.contains("xxh mismatch") && err.contains("deadbeef"), "{err}");
-            assert_eq!(std::fs::read(&protected).unwrap(), b"keep-existing-installer");
+            assert!(
+                err.contains("xxh mismatch") && err.contains("deadbeef"),
+                "{err}"
+            );
+            assert_eq!(
+                std::fs::read(&protected).unwrap(),
+                b"keep-existing-installer"
+            );
             let leftover_tmp = std::fs::read_dir(&dir)
                 .unwrap()
                 .filter_map(|e| e.ok())

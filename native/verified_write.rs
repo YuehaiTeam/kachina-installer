@@ -10,7 +10,7 @@ use std::io::{self, BufWriter, Read, Seek, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::pack_format::{clear_layout, CLEAR_LAYOUT_HEAD_LEN};
+use crate::pack_format::{normalize_installer_head, CLEAR_LAYOUT_HEAD_LEN};
 
 /// 写出内容应有的大小与 hash。`md5` 优先于 `xxh`（与数据块命名一致）；两者都没有时
 /// 大小与 hash 都不核对。
@@ -270,7 +270,7 @@ impl<'a, W: Write> HashingWriter<'a, W> {
 
     fn flush_head(&mut self) -> io::Result<()> {
         if let Some(mut head) = self.head.take() {
-            clear_layout(&mut head);
+            normalize_installer_head(&mut head);
             self.emit(&head)?;
         }
         Ok(())
@@ -609,6 +609,41 @@ mod tests {
         ));
         // 没有期望 hash 时不核对
         assert!(write_in_chunks(&bytes, Expected::default(), false, 1000).is_ok());
+    }
+
+    #[test]
+    fn clear_head_strips_layout_and_pe_signature_to_canonical_unsigned_pe() {
+        // 构造带非零 CheckSum、SECURITY_DIR（指向包尾之外）与布局头的 PE 头区
+        let mut signed = vec![0u8; 8192];
+        signed[0..2].copy_from_slice(b"MZ");
+        let pe = 0x100usize;
+        signed[0x3C..0x40].copy_from_slice(&(pe as u32).to_le_bytes());
+        signed[pe..pe + 4].copy_from_slice(b"PE\0\0");
+        let opt = pe + 24;
+        let dirs_rel = 112usize;
+        let opt_size = dirs_rel + 16 * 8;
+        signed[pe + 20..pe + 22].copy_from_slice(&(opt_size as u16).to_le_bytes());
+        signed[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        signed[opt + dirs_rel - 4..opt + dirs_rel].copy_from_slice(&16u32.to_le_bytes());
+        signed[opt + 64..opt + 68].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        let cert_dir = opt + dirs_rel + 4 * 8;
+        signed[cert_dir..cert_dir + 4].copy_from_slice(&0x2000_0000u32.to_le_bytes());
+        signed[cert_dir + 4..cert_dir + 8].copy_from_slice(&0x1800u32.to_le_bytes());
+        signed[MARKER_AT..MARKER_AT + 18].copy_from_slice(crate::pack_format::LAYOUT_MARKER);
+        signed[MARKER_AT + 18..MARKER_AT + 38].fill(0x5A);
+
+        let mut canonical = signed.clone();
+        normalize_installer_head(&mut canonical);
+        let expected = Expected {
+            size: canonical.len() as u64,
+            md5: None,
+            xxh: Some(xxh(&canonical)),
+        };
+
+        let (out, _) = write_in_chunks(&signed, expected, true, 513).unwrap();
+        assert_eq!(out, canonical);
+        assert_eq!(&out[opt + 64..opt + 68], &[0; 4]);
+        assert_eq!(&out[cert_dir..cert_dir + 8], &[0; 8]);
     }
 
     #[test]

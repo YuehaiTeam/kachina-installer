@@ -20,8 +20,9 @@ pub const TLV_MAGIC: &[u8; 4] = b"!IN\0";
 pub const LAYOUT_MARKER: &[u8] = b"!KachinaInstaller!";
 /// 布局头位于 PE 头部的 DOS stub，只在文件开头这一段内查找。
 pub const LAYOUT_SEARCH_LEN: usize = 64 * 1024;
-/// 抹布局头时缓存的文件开头长度；布局头位于 PE 的 DOS stub 内。
-pub const CLEAR_LAYOUT_HEAD_LEN: usize = 512;
+/// 规范化安装器头区时缓存的文件开头长度：覆盖 DOS stub 布局头与 PE Optional Header
+///（含 CheckSum 与安全目录项，真机 PE 的 `e_lfanew` 与头区均落在前 4 KiB 内）。
+pub const CLEAR_LAYOUT_HEAD_LEN: usize = 4096;
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct Embedded {
@@ -75,6 +76,107 @@ pub fn clear_layout(head: &mut [u8]) -> bool {
         }
         None => false,
     }
+}
+
+/// 清零 PE Optional Header 中的 `CheckSum`（4 字节）与 `DataDirectory[SECURITY_DIR]`（8 字节）：
+/// 从已签名的完整包或在线包截取头区落盘为卸载器/更新器时，尾部 `WIN_CERTIFICATE` 签名表不再存在，
+/// 必须清掉悬空的安全目录指针与旧校验和，使其成为合法的无签名 PE。非 PE 或头区截断时不改动。
+pub fn clear_pe_signature(head: &mut [u8]) -> bool {
+    if !is_pe_at(head, 0) {
+        return false;
+    }
+    let Some(pe) = le_u32(head, 0x3C).map(|v| v as usize) else {
+        return false;
+    };
+    let Some(optional_size) = le_u16(head, pe + 20).map(|v| v as usize) else {
+        return false;
+    };
+    let Some(optional) = pe.checked_add(24) else {
+        return false;
+    };
+    let Some(optional_end) = optional.checked_add(optional_size) else {
+        return false;
+    };
+    let Some(magic) = le_u16(head, optional) else {
+        return false;
+    };
+    let dirs = match magic {
+        0x10b => optional.checked_add(96),
+        0x20b => optional.checked_add(112),
+        _ => return false,
+    };
+    let Some(dirs) = dirs else {
+        return false;
+    };
+
+    let mut cleared = false;
+    // CheckSum 在 PE32 与 PE32+ 的 OptionalHeader 中均位于 +64，长度 4 字节。
+    if let Some(checksum_at) = optional.checked_add(64) {
+        if let Some(checksum_end) = checksum_at.checked_add(4) {
+            if checksum_end <= optional_end {
+                if let Some(slot) = head.get_mut(checksum_at..checksum_end) {
+                    slot.fill(0);
+                    cleared = true;
+                }
+            }
+        }
+    }
+
+    const SECURITY_DIR: usize = 4;
+    if let Some(dir_count) = dirs
+        .checked_sub(4)
+        .and_then(|at| le_u32(head, at))
+        .map(|v| v as usize)
+    {
+        if dir_count > SECURITY_DIR {
+            if let Some(cert_entry) = dirs.checked_add(SECURITY_DIR * 8) {
+                if let Some(cert_end) = cert_entry.checked_add(8) {
+                    if cert_end <= optional_end {
+                        if let Some(slot) = head.get_mut(cert_entry..cert_end) {
+                            slot.fill(0);
+                            cleared = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    cleared
+}
+
+/// 规范化安装器头区：清零布局头字段，并清除 PE `CheckSum` 与安全目录项，
+/// 无论输入来自未签名还是已签名的完整包/在线包，产出一致的合法无签名 PE 头区。
+pub fn normalize_installer_head(head: &mut [u8]) {
+    clear_layout(head);
+    clear_pe_signature(head);
+}
+
+/// 剥离裸 PE 自身的尾部 Authenticode 签名表并清零 PE `CheckSum` 与安全目录项：
+/// 用于 `pack` / `replace-bin` 写出新包前清理预签名 base，避免原签名表残留为死字节。
+pub fn strip_pe_signature(bytes: &mut Vec<u8>) {
+    let end = payload_end_offset(bytes);
+    bytes.truncate(end);
+    clear_pe_signature(bytes);
+}
+
+/// 返回包体载荷的有效结束偏移：若文件末尾是打包后追加的 Authenticode 签名表，
+/// 返回签名表起点；否则返回 `bytes.len()`。
+pub fn payload_end_offset(bytes: &[u8]) -> usize {
+    payload_end(bytes, pe_image(bytes).as_ref())
+}
+
+/// 返回在线包/更新器中 `base + \0CONFIG (+ 可选 \0IMAGE)` 的精确结束偏移（不含末尾
+/// Authenticode 对齐补零与签名表，与 `local::get_base_with_config` 口径一致）。
+/// 找不到位于首位的 `\0CONFIG` 时返回 `None`。
+pub fn installer_image_end(bytes: &[u8]) -> Option<usize> {
+    let embedded = scan_embedded(bytes);
+    let config = embedded.first().filter(|e| e.name == "\0CONFIG")?;
+    let mut end = config.offset.checked_add(config.size)?;
+    if let Some(image) = embedded.get(1).filter(|e| e.name == "\0IMAGE") {
+        end = image.offset.checked_add(image.size)?;
+    }
+    Some(end)
 }
 
 pub fn get_header_size(name: &str) -> usize {
@@ -733,6 +835,69 @@ mod tests {
         let mut short = original[..fields + 10].to_vec();
         assert!(!clear_layout(&mut short));
         assert_eq!(short, original[..fields + 10]);
+    }
+
+    #[test]
+    fn clear_pe_signature_and_normalize_handle_pe32_pe32plus_and_large_lfanew() {
+        // PE32+（默认 helper 在 0x80）与大 e_lfanew（0x200，SECURITY_DIR 越过旧 512B 边界）
+        for &(pe_at, magic, dirs_rel) in &[
+            (0x80usize, 0x20bu16, 112usize),
+            (0x80usize, 0x10bu16, 96usize),
+            (0x200usize, 0x20bu16, 112usize),
+        ] {
+            let mut buf = vec![0u8; 0x500];
+            buf[0..2].copy_from_slice(b"MZ");
+            buf[0x3C..0x40].copy_from_slice(&(pe_at as u32).to_le_bytes());
+            buf[pe_at..pe_at + 4].copy_from_slice(b"PE\0\0");
+            let opt_size = dirs_rel + 16 * 8;
+            buf[pe_at + 20..pe_at + 22].copy_from_slice(&(opt_size as u16).to_le_bytes());
+            let opt = pe_at + 24;
+            buf[opt..opt + 2].copy_from_slice(&magic.to_le_bytes());
+            buf[opt + dirs_rel - 4..opt + dirs_rel].copy_from_slice(&16u32.to_le_bytes());
+            // 写入非零 CheckSum 与 SECURITY_DIR，以及布局头
+            buf[opt + 64..opt + 68].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+            let cert_dir = opt + dirs_rel + 4 * 8;
+            buf[cert_dir..cert_dir + 4].copy_from_slice(&0x1000_0000u32.to_le_bytes());
+            buf[cert_dir + 4..cert_dir + 8].copy_from_slice(&0x2400u32.to_le_bytes());
+            write_layout(&mut buf, [0x500, 10, 20, 30, 40]);
+
+            let canonical = {
+                let mut c = buf.clone();
+                c[opt + 64..opt + 68].fill(0);
+                c[cert_dir..cert_dir + 8].fill(0);
+                clear_layout(&mut c);
+                c
+            };
+
+            normalize_installer_head(&mut buf);
+            assert_eq!(buf, canonical);
+            assert_eq!(parse_pack_layout(&buf).unwrap().base_end, 0);
+            assert!(pe_image(&buf).unwrap().cert.is_none());
+        }
+
+        // 非 PE 缓冲区不改动
+        let mut raw = vec![0x5Au8; 256];
+        assert!(!clear_pe_signature(&mut raw));
+        assert!(raw.iter().all(|&b| b == 0x5A));
+    }
+
+    #[test]
+    fn installer_image_end_strips_online_package_authenticode_tail() {
+        let mut online = pe(0x400);
+        write_layout(&mut online, [0; 5]);
+        online.extend_from_slice(&tlv("\0CONFIG", br#"{"appName":"Demo"}"#));
+        let expected_end = online.len();
+        assert_eq!(installer_image_end(&online), Some(expected_end));
+
+        // 模拟打包后签名：8 字节对齐补零 + 签名表 + 设置 SECURITY_DIR
+        let pad = (8 - online.len() % 8) % 8;
+        online.extend(std::iter::repeat_n(0u8, pad));
+        let cert_at = online.len();
+        online.extend_from_slice(&[0x30u8; 32]);
+        set_cert_dir(&mut online, cert_at, 32);
+
+        assert_eq!(payload_end_offset(&online), cert_at);
+        assert_eq!(installer_image_end(&online), Some(expected_end));
     }
 
     #[test]

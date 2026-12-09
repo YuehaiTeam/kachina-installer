@@ -63,11 +63,16 @@ async function test() {
       ['extract', '-i', installerPath, '--all', extractDir],
       'extract --all',
     );
-    if (!(await fs.pathExists(path.join(extractDir, 'app.exe')))) {
-      throw new Error('extract --all did not write app.exe');
+    const extractedApp = await fs.readFile(path.join(extractDir, 'app.exe'));
+    const expectedApp = await fs.readFile('./fixtures/test-app-v1/app.exe');
+    if (!extractedApp.equals(expectedApp)) {
+      throw new Error('extract --all app.exe content mismatch');
     }
-    if (!(await fs.pathExists(path.join(extractDir, 'config.json')))) {
-      throw new Error('extract --all did not write config.json');
+    const extractedConfig = await fs.readJSON(path.join(extractDir, 'config.json'));
+    if (extractedConfig.version !== '1.0.0') {
+      throw new Error(
+        `extract --all unexpected config.json version: ${extractedConfig.version}`,
+      );
     }
 
     console.log('Extracting CONFIG by hash name...');

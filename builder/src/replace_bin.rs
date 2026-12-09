@@ -5,7 +5,8 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 
 use super::pack::gen_index_header;
 use crate::pack_format::{
-    parse_pack_layout, read_json, scan_embedded, PackLayout, LAYOUT_SEARCH_LEN,
+    parse_pack_layout, payload_end_offset, read_json, scan_embedded, strip_pe_signature,
+    PackLayout, LAYOUT_SEARCH_LEN,
 };
 use crate::{cli::ReplaceBinArgs, local::get_reader_for_bundle};
 
@@ -185,9 +186,10 @@ pub async fn replace_base(
     let input_file = AsyncMmapFile::open(input)
         .await
         .map_err(|e| e.to_string())?;
-    let total_size = input_file.len() as u64;
+    // 若输入包带打包后追加的 Authenticode 签名表，换头时不把旧签名表拷进新包。
+    let payload_end = payload_end_offset(input_file.as_slice()) as u64;
     drop(input_file);
-    if start > total_size {
+    if start > payload_end {
         return Err("Packed payload start exceeds input size".to_string());
     }
 
@@ -199,21 +201,24 @@ pub async fn replace_base(
         }
     }
 
+    let mut clean_base = new_base.to_vec();
+    strip_pe_signature(&mut clean_base);
+
     let temp_output = temp_sibling(output)?;
     let write_result = async {
         let mut output_file = File::create(&temp_output)
             .await
             .map_err(|e| e.to_string())?;
         output_file
-            .write_all(new_base)
+            .write_all(&clean_base)
             .await
             .map_err(|e| e.to_string())?;
-        copy_data_range(input, &mut output_file, start, total_size - start).await?;
+        copy_data_range(input, &mut output_file, start, payload_end - start).await?;
         output_file.flush().await.map_err(|e| e.to_string())?;
         drop(output_file);
 
         let new_layout = PackLayout {
-            base_end: new_base.len() as u32,
+            base_end: clean_base.len() as u32,
             config_len: old_layout.config_len,
             theme_len: old_layout.theme_len,
             index_len: old_layout.index_len,
@@ -443,6 +448,42 @@ mod tests {
         }
         assert_eq!(names, vec!["old.exe".to_string()]);
 
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn replace_base_strips_trailing_authenticode_signature_from_signed_input() {
+        let mut old_base = crate::pack::test_pe::mock_pe32plus_base();
+        let base_end = old_base.len();
+        let config = config_tlv(br#"{"appName":"Demo"}"#);
+        let old_layout = PackLayout {
+            base_end: base_end as u32,
+            config_len: config.len() as u32,
+            theme_len: 0,
+            index_len: 0,
+            manifest_len: 0,
+        };
+        let header = old_layout.to_header();
+        old_base[0x4E..0x4E + header.len()].copy_from_slice(&header);
+
+        let mut input = old_base;
+        input.extend_from_slice(&config);
+        let pad = crate::pack::test_pe::mock_sign_pe(&mut input, 0x1357_2468, 48);
+
+        let new_base = pe_with(DOS_STUB, 64);
+        let dir =
+            std::env::temp_dir().join(format!("kachina-replace-sign-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let input_path = dir.join("signed.exe");
+        let output_path = dir.join("out.exe");
+        tokio::fs::write(&input_path, &input).await.unwrap();
+
+        replace_base(&input_path, &output_path, &new_base)
+            .await
+            .unwrap();
+        let output = tokio::fs::read(&output_path).await.unwrap();
+        // 不应把旧的 48 字节签名表拷进换头后的包
+        assert_eq!(output.len(), new_base.len() + config.len() + pad);
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

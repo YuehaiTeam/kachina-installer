@@ -302,6 +302,37 @@ async fn extract_by_hash_name(
     Ok(())
 }
 
+/// 将包内 zstd 压缩帧流式解压并写入 `output_path`。
+fn write_decompressed_entry(
+    file: &AsyncMmapFile,
+    entry: &Embedded,
+    output_path: &Path,
+) -> Result<(), String> {
+    let end = entry
+        .offset
+        .checked_add(entry.size)
+        .filter(|end| *end <= file.len())
+        .ok_or_else(|| format!("Embedded entry {} exceeds file bounds", entry.name))?;
+    let compressed = &file.as_slice()[entry.offset..end];
+    let mut decoder = zstd::Decoder::new(compressed)
+        .map_err(|e| format!("Failed to initialize zstd decoder for {}: {e}", entry.name))?;
+    let mut output = std::fs::File::create(output_path).map_err(|e| {
+        format!(
+            "Failed to create output file {}: {e}",
+            output_path.display()
+        )
+    })?;
+    if let Err(e) = std::io::copy(&mut decoder, &mut output) {
+        drop(output);
+        let _ = std::fs::remove_file(output_path);
+        return Err(format!(
+            "Failed to decompress embedded file {}: {e}",
+            entry.name
+        ));
+    }
+    Ok(())
+}
+
 // 实现通过metadata name提取
 async fn extract_by_meta_name(
     file: &AsyncMmapFile,
@@ -339,21 +370,7 @@ async fn extract_by_meta_name(
                 .map_err(|e| format!("Failed to create directory {}: {}", parent.display(), e))?;
         }
 
-        let mut output = tokio::fs::File::create(&output_path).await.map_err(|e| {
-            format!(
-                "Failed to create output file {}: {}",
-                output_path.display(),
-                e
-            )
-        })?;
-
-        let mut data = file
-            .range_reader(embedded_file.offset, embedded_file.size)
-            .map_err(|e| format!("Failed to read embedded file: {}", e))?;
-
-        tokio::io::copy(&mut data, &mut output)
-            .await
-            .map_err(|e| format!("Failed to write embedded file: {}", e))?;
+        write_decompressed_entry(file, embedded_file, &output_path)?;
 
         println!("Extracted file: {} -> {}", meta_name, output_path.display());
     }
@@ -426,7 +443,7 @@ async fn extract_all_files(
 
     // 先完成全部路径解析与安全校验，再落盘：任何一条越界即整体失败，
     // 不留下半次提取。
-    let mut plan: Vec<(String, std::path::PathBuf, &Embedded)> = Vec::new();
+    let mut plan: Vec<(String, std::path::PathBuf, &Embedded, bool)> = Vec::new();
     let mut planned_paths: HashSet<String> = HashSet::new();
 
     // 以 metadata.hashed 的文件路径为主：一个数据块可服务多个目标路径
@@ -443,13 +460,13 @@ async fn extract_all_files(
                 let output_path = archive_path(output_dir, file_name)?;
                 verify_within_root(output_dir, &output_path).await?;
                 if planned_paths.insert(output_path.to_string_lossy().into_owned()) {
-                    plan.push((file_name.clone(), output_path, embedded_file));
+                    plan.push((file_name.clone(), output_path, embedded_file, true));
                 }
             }
         }
     }
 
-    // 未被 hashed 引用的数据块（追加的资源、补丁块）按自身名称导出。
+    // 未被 hashed 引用的数据块（追加的资源、补丁块）按自身名称原样导出。
     for embedded_file in &embedded {
         // 跳过内部文件
         if embedded_file.name.starts_with('\0') {
@@ -461,11 +478,16 @@ async fn extract_all_files(
         let output_path = archive_path(output_dir, &embedded_file.name)?;
         verify_within_root(output_dir, &output_path).await?;
         if planned_paths.insert(output_path.to_string_lossy().into_owned()) {
-            plan.push((embedded_file.name.clone(), output_path, embedded_file));
+            plan.push((
+                embedded_file.name.clone(),
+                output_path,
+                embedded_file,
+                false,
+            ));
         }
     }
 
-    for (file_name, output_path, embedded_file) in plan {
+    for (file_name, output_path, embedded_file, decompress) in plan {
         // 确保父目录存在
         if let Some(parent) = output_path.parent() {
             tokio::fs::create_dir_all(parent)
@@ -473,21 +495,25 @@ async fn extract_all_files(
                 .map_err(|e| format!("Failed to create directory {}: {}", parent.display(), e))?;
         }
 
-        let mut output = tokio::fs::File::create(&output_path).await.map_err(|e| {
-            format!(
-                "Failed to create output file {}: {}",
-                output_path.display(),
-                e
-            )
-        })?;
+        if decompress {
+            write_decompressed_entry(file, embedded_file, &output_path)?;
+        } else {
+            let mut output = tokio::fs::File::create(&output_path).await.map_err(|e| {
+                format!(
+                    "Failed to create output file {}: {}",
+                    output_path.display(),
+                    e
+                )
+            })?;
 
-        let mut data = file
-            .range_reader(embedded_file.offset, embedded_file.size)
-            .map_err(|e| format!("Failed to read embedded file: {}", e))?;
+            let mut data = file
+                .range_reader(embedded_file.offset, embedded_file.size)
+                .map_err(|e| format!("Failed to read embedded file: {}", e))?;
 
-        tokio::io::copy(&mut data, &mut output)
-            .await
-            .map_err(|e| format!("Failed to write embedded file: {}", e))?;
+            tokio::io::copy(&mut data, &mut output)
+                .await
+                .map_err(|e| format!("Failed to write embedded file: {}", e))?;
+        }
 
         println!("Extracted file: {} -> {}", file_name, output_path.display());
     }
@@ -641,5 +667,93 @@ mod tests {
     #[test]
     fn sanitize_null_internal_names() {
         assert_eq!(sanitize_output_name("\0CONFIG"), "_CONFIG");
+    }
+
+    #[tokio::test]
+    async fn extract_all_and_meta_name_decompress_while_name_stays_raw() {
+        fn tlv(name: &[u8], body: &[u8]) -> Vec<u8> {
+            let mut out = b"!IN\0".to_vec();
+            out.extend((name.len() as u16).to_be_bytes());
+            out.extend(name);
+            out.extend((body.len() as u32).to_be_bytes());
+            out.extend(body);
+            out
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("kachina-extract-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let plain = b"hello decompressed world\n";
+        let frame = zstd::encode_all(plain.as_slice(), 1).unwrap();
+        let raw_extra = b"raw-appended-payload";
+
+        let config_bytes = br#"{"appName":"Demo"}"#;
+        let meta = RepoMetadata {
+            repo_name: "Demo".into(),
+            tag_name: "v1".into(),
+            hashed: vec![FileMeta {
+                file_name: "sub/hello.txt".into(),
+                size: plain.len() as u64,
+                md5: None,
+                xxh: Some("deadbeef".into()),
+                installer: None,
+            }],
+            patches: vec![],
+            installer: None,
+            deletes: vec![],
+            packing_info: vec![],
+            data_split_hint: None,
+        };
+        let meta_bytes = serde_json::to_vec(&meta).unwrap();
+
+        let mut pkg = vec![0u8; 256];
+        let cfg_tlv = tlv(b"\0CONFIG", config_bytes);
+        let meta_tlv = tlv(b"\0META", &meta_bytes);
+        let file_tlv = tlv(b"deadbeef", &frame);
+        let extra_tlv = tlv(b"extra.bin", raw_extra);
+        let mut header = crate::pack_format::LAYOUT_MARKER.to_vec();
+        for v in [256u32, cfg_tlv.len() as u32, 0, 0, meta_tlv.len() as u32] {
+            header.extend(v.to_be_bytes());
+        }
+        pkg[64..64 + header.len()].copy_from_slice(&header);
+        pkg.extend(cfg_tlv);
+        pkg.extend(meta_tlv);
+        pkg.extend(file_tlv);
+        pkg.extend(extra_tlv);
+
+        let pkg_path = dir.join("pkg.exe");
+        std::fs::write(&pkg_path, &pkg).unwrap();
+
+        // --all：metadata.hashed 解压还原原文，追加的资源保持原样
+        let all_dir = dir.join("all");
+        let mut args = extract_args();
+        args.input = pkg_path.clone();
+        args.all = Some(all_dir.clone());
+        extract_cli(args).await.unwrap();
+        assert_eq!(std::fs::read(all_dir.join("sub/hello.txt")).unwrap(), plain);
+        assert_eq!(std::fs::read(all_dir.join("extra.bin")).unwrap(), raw_extra);
+
+        // --meta-name：按原始文件名解压还原原文
+        let meta_out = dir.join("single.txt");
+        let mut args = extract_args();
+        args.input = pkg_path.clone();
+        args.meta_name = vec!["sub/hello.txt".into()];
+        args.file = vec![meta_out.clone()];
+        extract_cli(args).await.unwrap();
+        assert_eq!(std::fs::read(&meta_out).unwrap(), plain);
+
+        // -n：原样导出内嵌块（包括未解压的 zstd 帧与明文 \0CONFIG）
+        let raw_frame_out = dir.join("raw.zst");
+        let cfg_out = dir.join("cfg.json");
+        let mut args = extract_args();
+        args.input = pkg_path.clone();
+        args.name = vec!["deadbeef".into(), "\\0CONFIG".into()];
+        args.file = vec![raw_frame_out.clone(), cfg_out.clone()];
+        extract_cli(args).await.unwrap();
+        assert_eq!(std::fs::read(&raw_frame_out).unwrap(), frame);
+        assert_eq!(std::fs::read(&cfg_out).unwrap(), config_bytes);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

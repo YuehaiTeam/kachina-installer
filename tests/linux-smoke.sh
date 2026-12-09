@@ -43,7 +43,8 @@ echo "== pack（自提取 + icon）=="
 echo "== extract --list / --all =="
 "$BUILDER" extract -i packed.exe --list
 "$BUILDER" extract -i packed.exe --all extracted
-[ -n "$(ls extracted)" ] || { echo "extract produced nothing"; exit 1; }
+cmp extracted/a.txt v2/a.txt || { echo "extract --all a.txt content mismatch"; exit 1; }
+cmp extracted/big.bin v2/big.bin || { echo "extract --all big.bin content mismatch"; exit 1; }
 
 echo "== replace-bin（自提取）=="
 "$BUILDER" replace-bin packed.exe -o replaced.exe
@@ -53,8 +54,7 @@ echo "== replace-bin --base kachina-sfx.exe（便携包路径）=="
 "$BUILDER" replace-bin packed.exe --base "$SFX" --icon "$ICON" -o portable.exe
 [ -s portable.exe ] || { echo "portable.exe empty"; exit 1; }
 # 校验 replace-bin 后载荷完整：extract --list 空载荷也返回成功（只打印表头），
-# 且 extract --all 转储的是 zstd 压缩原始块（不解压），无法对照明文源文件。
-# 正确口径是逐字节对比 replace 前后两包提取出的全部嵌入块——replace-bin 必须原样保留。
+# 逐字节对比 replace 前后两包提取出的全部文件（含解压后的应用文件与原样补丁块）——replace-bin 必须原样保留。
 "$BUILDER" extract -i packed.exe --all before-out >/dev/null
 "$BUILDER" extract -i portable.exe --all portable-out >/dev/null
 diff -r before-out portable-out || { echo "portable.exe payload differs from packed.exe"; exit 1; }

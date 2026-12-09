@@ -89,6 +89,8 @@ kachina-builder.exe pack -c kachina.config.json -o Kachina.update.exe --icon ico
 kachina-builder.exe gen -j 8 -i {AppDir} -m metadata.json -o hashed -r {AppId} -t {Version} -u Kachina.update.exe
 ```
 
+如需生成增量补丁与删除列表，可附加 `-d` 指定旧版本目录或旧离线包（支持重复传入多个旧版本），例如追加 `-d Kachina.Install.Old.exe`。
+
 4. 构建离线包
 
 ```bat
@@ -123,6 +125,16 @@ kachina-builder.exe extract -i Kachina.Install.exe --meta-name "Main.exe"
 ```
 
 提示：`--name` / `--meta-name` / `--all` / `--list` 四种模式互斥，一次只能用一种。
+
+#### 拆包为静态下载源（kachina-builder split）
+
+当单个离线包超过 CDN 或对象存储的单文件上限时，可以把离线包拆成多个小块与一份 `{name}.json`，将输出目录整体放到静态 HTTP 服务上，配置 `source` 指向该 json 即可：
+
+```bat
+kachina-builder.exe split -i Kachina.Install.exe -o split_out -n v1.2.3
+```
+
+如需调整小文件分块上限，可在打包时通过 `pack --max-window-mib` 指定（默认 480，应不超过目标 CDN 的单文件限制；单个大文件不拆分）。
 
 #### 多安装源
 

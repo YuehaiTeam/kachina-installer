@@ -163,7 +163,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for NetworkInsightStream<S> {
                         let total_bytes = self.network_bytes;
 
                         if let Ok(mut insight) = self.insight.try_lock() {
-                            insight.size = total_bytes as u32;
+                            insight.size = total_bytes;
                             insight.time = self.response_received_time.elapsed().as_millis() as u32;
                         }
                         self.sync_active_stats(total_bytes, self.net_wait);
@@ -241,7 +241,7 @@ impl<S> NetworkInsightStream<S> {
     pub fn new(
         stream: S,
         url: &str,
-        range: Vec<(u32, u32)>,
+        range: Vec<(u64, u64)>,
         request_start_time: tokio::time::Instant,
         response_received_time: tokio::time::Instant,
         expected: Option<u64>,
@@ -318,7 +318,7 @@ impl<S> NetworkInsightStream<S> {
         if let Ok(mut insight) = self.insight.try_lock() {
             insight.error = Some(failure.tag.clone());
             insight.time = self.response_received_time.elapsed().as_millis() as u32;
-            insight.size = self.network_bytes as u32;
+            insight.size = self.network_bytes;
         }
         std::io::Error::other(ClassifiedNetworkError {
             failure,
@@ -992,22 +992,22 @@ fn validate_range_response(
     Ok(())
 }
 
-fn parse_range_string(range: &str) -> Vec<(u32, u32)> {
+fn parse_range_string(range: &str) -> Vec<(u64, u64)> {
     range
         .split(',')
         .filter_map(|part| {
             let (start, end) = part.trim().split_once('-')?;
-            let start = start.parse::<u32>().ok()?;
+            let start = start.parse::<u64>().ok()?;
             if end.is_empty() {
-                Some((start, u32::MAX))
+                Some((start, u64::MAX))
             } else {
-                Some((start, end.parse::<u32>().ok()?))
+                Some((start, end.parse::<u64>().ok()?))
             }
         })
         .collect()
 }
 
-fn insight_range_vec(request_range: Option<&str>, offset: usize, size: usize) -> Vec<(u32, u32)> {
+fn insight_range_vec(request_range: Option<&str>, offset: usize, size: usize) -> Vec<(u64, u64)> {
     if size == 0 {
         return vec![];
     }
@@ -1017,7 +1017,7 @@ fn insight_range_vec(request_range: Option<&str>, offset: usize, size: usize) ->
             return parsed;
         }
     }
-    vec![(offset as u32, (offset + size - 1) as u32)]
+    vec![(offset as u64, (offset + size - 1) as u64)]
 }
 
 /// Raw bytes of a block inside the running package.
@@ -1535,7 +1535,7 @@ mod tests {
 
     #[test]
     fn parse_range_keeps_open_end() {
-        assert_eq!(parse_range_string("0-"), vec![(0, u32::MAX)]);
+        assert_eq!(parse_range_string("0-"), vec![(0, u64::MAX)]);
         assert_eq!(parse_range_string("100-200"), vec![(100, 200)]);
         assert_eq!(insight_range_vec(Some("10-14"), 0, 5), vec![(10, 14)]);
         assert_eq!(insight_range_vec(None, 10, 5), vec![(10, 14)]);

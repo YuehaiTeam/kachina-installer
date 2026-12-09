@@ -38,6 +38,7 @@ const rnd_100k_3 = crypto.randomBytes(1024 * 800);
 const rnd_100k_4 = crypto.randomBytes(1024 * 1000);
 const rnd_100k_5 = crypto.randomBytes(1024 * 1000);
 const rnd_100k_6 = crypto.randomBytes(1024 * 500);
+const rnd_shared = crypto.randomBytes(1024 * 40);
 
 async function createAppFiles() {
   // app.exe 以 cmd.exe 映像开头，版本标记与数据接在映像之后：shell 只给合法 PE 建快捷方式，
@@ -82,6 +83,9 @@ async function createAppFiles() {
     crypto.randomBytes(1024 * 10),
   );
 
+  // data/shared.dat - v1/v2 内容相同，供压缩帧复用
+  await fs.writeFile(path.join(V1_DIR, 'data/shared.dat'), rnd_shared);
+
   await fs.ensureDir(path.join(V1_DIR, 'User'));
   await fs.writeFile(
     path.join(V1_DIR, 'User/settings.json'),
@@ -125,6 +129,9 @@ async function createAppFiles() {
     path.join(V2_DIR, 'data/assets.dat'),
     crypto.randomBytes(1024 * 15),
   );
+
+  // data/shared.dat - 与 v1 内容相同
+  await fs.writeFile(path.join(V2_DIR, 'data/shared.dat'), rnd_shared);
 
   // data/new-assets.dat - v2新增数据
   await fs.writeFile(
@@ -279,8 +286,48 @@ async function buildCompletePackages() {
   await $`& ${builderPath} pack -c ${path.join(FIXTURES_DIR, 'kachina.config.v2.json')} --icon ${iconPath} -o ${path.join(V2_DIR, 'updater.exe')}`;
 
   console.log(chalk.gray('  Generating v2 metadata...'));
-  // 步骤3: 生成v2 metadata
-  await $`& ${builderPath} gen -j 2 -i ${V2_DIR} -m ${path.join(FIXTURES_DIR, 'v2-metadata.json')} -d ${V1_DIR} -o ${path.join(FIXTURES_DIR, 'v2-hashed')} -r TestApp -t 2.0.0 -u ${path.join(V2_DIR, 'updater.exe')}`;
+  // 步骤3: 生成v2 metadata（-d 用 v1 安装包，同时复用其中的压缩帧）
+  const v2Gen = await $`& ${builderPath} gen -j 2 -i ${V2_DIR} -m ${path.join(FIXTURES_DIR, 'v2-metadata.json')} -d ${path.join(FIXTURES_DIR, 'test-app-v1.exe')} -o ${path.join(FIXTURES_DIR, 'v2-hashed')} -r TestApp -t 2.0.0 -u ${path.join(V2_DIR, 'updater.exe')}`;
+
+  // 安装包模式应与目录模式产出相同的 metadata，且确有压缩帧被复用
+  const reusedMatch = v2Gen.stdout.match(/Reused (\d+) frames/);
+  const reusedCount = reusedMatch ? Number(reusedMatch[1]) : 0;
+  if (reusedCount <= 0) {
+    throw new Error(`package-mode gen reused no frames: ${v2Gen.stdout}`);
+  }
+  console.log(chalk.gray(`  Package-mode gen reused ${reusedCount} frames`));
+
+  const dirGenDir = path.join(FIXTURES_DIR, 'v2-gen-dir-check');
+  await fs.emptyDir(dirGenDir);
+  await $`& ${builderPath} gen -j 2 -i ${V2_DIR} -m ${path.join(dirGenDir, 'v2-metadata.json')} -d ${V1_DIR} -o ${path.join(dirGenDir, 'v2-hashed')} -r TestApp -t 2.0.0 -u ${path.join(V2_DIR, 'updater.exe')}`;
+  const packageMeta = await fs.readJson(path.join(FIXTURES_DIR, 'v2-metadata.json'));
+  const dirMeta = await fs.readJson(path.join(dirGenDir, 'v2-metadata.json'));
+  const canonical = (value) => {
+    if (Array.isArray(value)) {
+      return value
+        .map(canonical)
+        .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+    }
+    if (value && typeof value === 'object') {
+      return Object.fromEntries(
+        Object.keys(value)
+          .sort()
+          .map((k) => [k, canonical(value[k])]),
+      );
+    }
+    return value;
+  };
+  for (const key of ['hashed', 'patches', 'deletes', 'packing_info']) {
+    const a = JSON.stringify(canonical(packageMeta[key] ?? null));
+    const b = JSON.stringify(canonical(dirMeta[key] ?? null));
+    if (a !== b) {
+      throw new Error(
+        `metadata ${key} differs between package-mode and dir-mode gen\npackage: ${a}\ndir: ${b}`,
+      );
+    }
+  }
+  await fs.remove(dirGenDir);
+  console.log(chalk.gray('  Package-mode and dir-mode metadata are identical'));
 
   console.log(chalk.gray('  Building v2 offline package...'));
   // 步骤4: 构建v2离线包
