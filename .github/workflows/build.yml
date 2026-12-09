@@ -4,7 +4,8 @@ on:
   pull_request:
 env:
   CARGO_TERM_COLOR: always
-  RUST_NIGHTLY_VERSION: nightly
+  # Pin to nightly-2026-12-08: nightly-2026-12-09 triggers unresolved core::os::windows::___fastfail on x86_64-win7-windows-msvc.
+  RUST_NIGHTLY_VERSION: nightly-2026-12-08
 jobs:
   build:
     runs-on: windows-2022
