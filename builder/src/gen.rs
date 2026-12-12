@@ -13,7 +13,7 @@ use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use tokio::{io::AsyncWriteExt, task::JoinSet};
 
 use crate::{
-    cli::GenArgs,
+    cli::{DiffLimit, GenArgs},
     metadata::deep_generate_metadata,
     old_version::{canonicalize_updater_bytes, xxh_of, OldVersion},
     utils::{
@@ -53,6 +53,25 @@ struct GenTask {
     /// 由 `-u` 构建的 updater 任务：安装包旧版本里它不在 metadata.hashed，
     /// 而是经 `normalize_installer_head` 规范化后的包头部，按任务标记而非按文件名识别。
     is_updater: bool,
+}
+
+/// 补丁保留判定：硬兜底 diff_comp < target_comp 与全部 --diff-max 上限取最严。
+/// 返回 (是否保留, 最严上限字节数)。
+fn diff_keep_decision(diff_comp: u64, target_comp: u64, limits: &[DiffLimit]) -> (bool, u64) {
+    let mut allowed = target_comp.saturating_sub(1);
+    for limit in limits {
+        allowed = allowed.min(limit.cap_bytes(target_comp));
+    }
+    (diff_comp <= allowed, allowed)
+}
+
+/// 生效的 --diff-max 列表：未显式传入时默认等价于单个 50%
+fn effective_diff_limits(args: &[DiffLimit]) -> Vec<DiffLimit> {
+    if args.is_empty() {
+        vec![DiffLimit::Percent(50.0)]
+    } else {
+        args.to_vec()
+    }
 }
 
 pub async fn gen_cli(args: GenArgs) {
@@ -315,6 +334,13 @@ pub async fn gen_cli(args: GenArgs) {
             let mut diffs = Vec::new();
             let mut deletes = Vec::new();
             let diff_specs: Vec<String> = args.diff_vers.clone().unwrap_or_default();
+            // 未显式传 --diff-max 时默认等价于单个 50%；显式传入则不再叠加默认
+            let diff_limits: Arc<Vec<DiffLimit>> = Arc::new(effective_diff_limits(&args.diff_max));
+            // 跨 -d 版本去重：同一 (old_hash, new_hash) 只尝试一次（含被淘汰的），
+            // 既不重复跑 hdiff/zstd、避免并发写同一临时文件，也不重复写 PatchInfo
+            let seen_pairs: Arc<std::sync::Mutex<HashSet<(String, String)>>> =
+                Arc::new(std::sync::Mutex::new(HashSet::new()));
+            let diff_min_size = args.diff_min_size;
             // loop through diff_versions
             for (diff_index, diff_ver) in old_versions.iter().enumerate() {
                 let diff_spec = diff_specs.get(diff_index).cloned().unwrap_or_default();
@@ -345,6 +371,8 @@ pub async fn gen_cli(args: GenArgs) {
                     let task = task.clone();
                     let ignore = ignore.clone();
                     let canonical_updater = canonical_updater.clone();
+                    let diff_limits = diff_limits.clone();
+                    let seen_pairs = seen_pairs.clone();
                     set.spawn(async move {
                         let is_updater = task.is_updater;
                         let file = task.meta;
@@ -355,8 +383,8 @@ pub async fn gen_cli(args: GenArgs) {
                             println!("File {:?} ignored", file.file_name);
                             return None;
                         }
-                        // file should > 1M
-                        if file.size < 1024 * 1024 {
+                        // 小于 --diff-min-size 的文件跳过（0 表示不按大小跳过）
+                        if file.size < diff_min_size {
                             println!("File {:?} too small, skipped", file.file_name);
                             return None;
                         }
@@ -371,6 +399,18 @@ pub async fn gen_cli(args: GenArgs) {
                             // hash same, skip
                             println!("File {:?} hash same, skipped", file.file_name);
                             return None;
+                        }
+                        // 跨版本 pair 去重：先占位再计算，并发重复直接跳过
+                        {
+                            let pair = (old_hash.clone(), file.xxh.clone().unwrap());
+                            let mut seen = seen_pairs.lock().unwrap();
+                            if !seen.insert(pair) {
+                                println!(
+                                    "File {:?} diff pair already attempted, skipped",
+                                    file.file_name
+                                );
+                                return None;
+                            }
                         }
                         // hash different, generate diff
                         let output_path = output_dir.join(format!(
@@ -439,19 +479,44 @@ pub async fn gen_cli(args: GenArgs) {
                         tokio::fs::remove_file(&output_path)
                             .await
                             .expect("failed to remove uncompressed diff");
-                        // if diff size is 50%+ of new file size, delete diff and skip
-                        let diff_size = tokio::fs::metadata(&compressed_path)
+                        // 淘汰判定一律对比压缩后字节数：output_dir/<new_hash> 即
+                        // 压缩后新文件（第一阶段已写入，含帧复用），patch 侧为压缩补丁
+                        let diff_comp = tokio::fs::metadata(&compressed_path)
                             .await
                             .expect("failed to get diff size")
                             .len();
-                        let old_size = old.size;
-                        if diff_size > (file.size / 2) {
+                        let target_comp = tokio::fs::metadata(
+                            output_dir.join(file.xxh.as_ref().unwrap()),
+                        )
+                        .await
+                        .expect("failed to get compressed target size")
+                        .len();
+                        let (kept, allowed) =
+                            diff_keep_decision(diff_comp, target_comp, &diff_limits);
+                        let pct = if target_comp > 0 {
+                            diff_comp as f64 * 100.0 / target_comp as f64
+                        } else {
+                            f64::INFINITY
+                        };
+                        if !kept {
                             tokio::fs::remove_file(&compressed_path)
                                 .await
                                 .expect("failed to remove diff");
-                            println!("File {:?} diff too large, skipped", file.file_name);
+                            println!(
+                                "Diff {:?}: {} / {} ({:.1}%, limit {}) -> skipped",
+                                file.file_name, diff_comp, target_comp, pct, allowed
+                            );
                             return None;
                         }
+                        println!(
+                            "Diff {:?}: {} / {} ({:.1}%, saved {}) -> kept",
+                            file.file_name,
+                            diff_comp,
+                            target_comp,
+                            pct,
+                            target_comp - diff_comp
+                        );
+                        let old_size = old.size;
                         Some(PatchInfo {
                             file_name: file.file_name.clone(),
                             size: diff_original_size,
@@ -691,5 +756,271 @@ mod tests {
         assert_eq!(metadata[0].file_name, "app.exe");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    mod diff_cutoff {
+        use super::super::{diff_keep_decision, effective_diff_limits, gen_cli};
+        use crate::cli::{DiffLimit, GenArgs};
+        use crate::utils::metadata::RepoMetadata;
+        use std::path::{Path, PathBuf};
+
+        fn pct(p: f64) -> DiffLimit {
+            DiffLimit::Percent(p)
+        }
+        fn abs(b: u64) -> DiffLimit {
+            DiffLimit::Bytes(b)
+        }
+
+        #[test]
+        fn decision_hard_floor_always_applies() {
+            // diff_comp >= target_comp 即使 100% 或超大绝对体积也必须淘汰
+            for limits in [vec![pct(100.0)], vec![abs(u64::MAX / 2)]] {
+                let (kept, _) = diff_keep_decision(1000, 1000, &limits);
+                assert!(!kept, "equal sizes must be dropped: {limits:?}");
+                let (kept, _) = diff_keep_decision(1200, 1000, &limits);
+                assert!(!kept, "larger diff must be dropped: {limits:?}");
+                let (kept, _) = diff_keep_decision(999, 1000, &limits);
+                assert!(kept, "strictly smaller diff is kept under 100%: {limits:?}");
+            }
+        }
+
+        #[test]
+        fn decision_percent_applies_to_compressed_target() {
+            // 50% of compressed target 1000 -> cap 500
+            let (kept, allowed) = diff_keep_decision(500, 1000, &[pct(50.0)]);
+            assert!(kept && allowed == 500);
+            let (kept, _) = diff_keep_decision(501, 1000, &[pct(50.0)]);
+            assert!(!kept);
+            // 33.5% 精度：floor(1000 * 33.5 / 100) = 335
+            let (_, allowed) = diff_keep_decision(0, 1000, &[pct(33.5)]);
+            assert_eq!(allowed, 335);
+        }
+
+        #[test]
+        fn decision_abs_only_does_not_stack_default_percent() {
+            // 只传 10M 绝对体积：60% 的压缩比例仍保留（不叠加默认 50%）
+            let (kept, _) = diff_keep_decision(600, 1000, &[abs(10 * 1024 * 1024)]);
+            assert!(kept, "abs-only must not apply default 50%");
+        }
+
+        #[test]
+        fn decision_multiple_limits_and_strictest() {
+            // 50% cap=500，abs 400 更严 -> allowed=400
+            let (_, allowed) = diff_keep_decision(0, 1000, &[pct(50.0), abs(400)]);
+            assert_eq!(allowed, 400);
+            let (kept, _) = diff_keep_decision(450, 1000, &[pct(50.0), abs(400)]);
+            assert!(!kept, "must satisfy the strictest limit");
+            let (kept, _) = diff_keep_decision(400, 1000, &[pct(50.0), abs(400)]);
+            assert!(kept);
+            // 反向：abs 宽松、percent 更严
+            let (_, allowed) = diff_keep_decision(0, 1000, &[pct(50.0), abs(900)]);
+            assert_eq!(allowed, 500);
+        }
+
+        #[test]
+        fn effective_limits_default_is_50_percent() {
+            assert_eq!(effective_diff_limits(&[]), vec![pct(50.0)]);
+            assert_eq!(effective_diff_limits(&[abs(5)]), vec![abs(5)]);
+        }
+
+        // ---------- integration fixtures ----------
+
+        fn xorshift_bytes(seed: u64, len: usize) -> Vec<u8> {
+            let mut state = seed.max(1);
+            let mut out = Vec::with_capacity(len);
+            while out.len() < len {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                out.extend_from_slice(&state.to_le_bytes());
+            }
+            out.truncate(len);
+            out
+        }
+
+        fn tempdir(tag: &str) -> PathBuf {
+            let dir = std::env::temp_dir().join(format!(
+                "kachina-gen-test-{}-{}",
+                tag,
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        async fn run_gen(
+            new_dir: &Path,
+            old_dirs: &[&Path],
+            diff_max: Vec<DiffLimit>,
+            diff_min_size: u64,
+        ) -> (RepoMetadata, PathBuf) {
+            let out = tempdir("out");
+            let meta = out.join("meta.json");
+            let cas = out.join("cas");
+            let args = GenArgs {
+                input_dir: new_dir.to_path_buf(),
+                output_metadata: meta.clone(),
+                output_dir: cas,
+                repo: "test".into(),
+                tag: "t".into(),
+                diff_vers: Some(
+                    old_dirs
+                        .iter()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .collect(),
+                ),
+                diff_ignore: None,
+                updater: None,
+                updater_name: None,
+                zstd_concurrency: 2,
+                diff_max,
+                diff_min_size,
+            };
+            gen_cli(args).await;
+            let text = std::fs::read_to_string(&meta).unwrap();
+            (serde_json::from_str(&text).unwrap(), out)
+        }
+
+        #[tokio::test]
+        async fn highly_compressible_large_diff_dropped_at_default() {
+            // 2MB 几乎全零（压缩后极小），中间嵌入 400KB 随机块：
+            // 压缩补丁体积占压缩后新文件 ~95%+，默认 50% 必须淘汰；
+            // 而按旧基准（未压缩原文一半 1MB）它会被错误保留。
+            let old_dir = tempdir("old");
+            let new_dir = tempdir("new");
+            let size = 2 * 1024 * 1024;
+            std::fs::write(old_dir.join("big.bin"), vec![0u8; size]).unwrap();
+            let mut new_bytes = vec![0u8; size];
+            let rand = xorshift_bytes(42, 400 * 1024);
+            new_bytes[1024 * 1024..1024 * 1024 + rand.len()].copy_from_slice(&rand);
+            std::fs::write(new_dir.join("big.bin"), &new_bytes).unwrap();
+
+            let (meta, _out) = run_gen(&new_dir, &[&old_dir], vec![], 1024 * 1024).await;
+            assert!(
+                meta.patches.iter().all(|p| p.file_name != "big.bin"),
+                "high compressed-ratio diff must be dropped at default 50%"
+            );
+        }
+
+        #[tokio::test]
+        async fn hard_floor_drops_full_rewrite_even_with_large_limits() {
+            // 完全不相关的随机内容：压缩补丁 >= 压缩全量，即使放宽阈值也必须淘汰
+            let old_dir = tempdir("old");
+            let new_dir = tempdir("new");
+            let size = 1024 * 1024 + 12345;
+            std::fs::write(old_dir.join("app.bin"), xorshift_bytes(7, size)).unwrap();
+            std::fs::write(new_dir.join("app.bin"), xorshift_bytes(99, size)).unwrap();
+
+            for limits in [vec![pct(100.0)], vec![abs(u64::MAX / 2)]] {
+                let (meta, _out) =
+                    run_gen(&new_dir, &[&old_dir], limits.clone(), 1024 * 1024).await;
+                assert!(
+                    meta.patches.iter().all(|p| p.file_name != "app.bin"),
+                    "full-rewrite diff must be dropped even with {limits:?}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn small_change_patch_kept() {
+            // 不可压缩随机大文件中的 10KB 小改动：补丁极小，必须保留
+            let old_dir = tempdir("old");
+            let new_dir = tempdir("new");
+            let size = 1024 * 1024 + 7777;
+            let base = xorshift_bytes(5, size);
+            std::fs::write(old_dir.join("app.bin"), &base).unwrap();
+            let mut new_bytes = base.clone();
+            let patch_region = xorshift_bytes(6, 10 * 1024);
+            new_bytes[5000..5000 + patch_region.len()].copy_from_slice(&patch_region);
+            std::fs::write(new_dir.join("app.bin"), &new_bytes).unwrap();
+
+            let (meta, _out) = run_gen(&new_dir, &[&old_dir], vec![], 1024 * 1024).await;
+            let patches: Vec<_> = meta
+                .patches
+                .iter()
+                .filter(|p| p.file_name == "app.bin")
+                .collect();
+            assert_eq!(patches.len(), 1, "small-change patch must be kept");
+        }
+
+        #[tokio::test]
+        async fn duplicate_pairs_across_versions_generate_single_patch() {
+            // 两个 -d 版本里同一文件哈希相同：只生成/写入 1 条 PatchInfo
+            let old_a = tempdir("olda");
+            let old_b = tempdir("oldb");
+            let new_dir = tempdir("new");
+            let size = 1024 * 1024 + 5555;
+            let base = xorshift_bytes(11, size);
+            std::fs::write(old_a.join("app.bin"), &base).unwrap();
+            std::fs::write(old_b.join("app.bin"), &base).unwrap();
+            let mut new_bytes = base.clone();
+            let patch_region = xorshift_bytes(12, 4096);
+            new_bytes[1000..1000 + patch_region.len()].copy_from_slice(&patch_region);
+            std::fs::write(new_dir.join("app.bin"), &new_bytes).unwrap();
+
+            let (meta, _out) = run_gen(&new_dir, &[&old_a, &old_b], vec![], 1024 * 1024).await;
+            let count = meta
+                .patches
+                .iter()
+                .filter(|p| p.file_name == "app.bin")
+                .count();
+            assert_eq!(count, 1, "duplicate (old,new) pair must yield exactly one patch");
+        }
+
+        #[tokio::test]
+        async fn diff_min_size_controls_skip() {
+            let old_dir = tempdir("old");
+            let new_dir = tempdir("new");
+            // 500KB 文件带小改动
+            let size = 500 * 1024;
+            let base = xorshift_bytes(21, size);
+            std::fs::write(old_dir.join("small.bin"), &base).unwrap();
+            let mut new_bytes = base.clone();
+            new_bytes[100..200].copy_from_slice(&xorshift_bytes(22, 100));
+            std::fs::write(new_dir.join("small.bin"), &new_bytes).unwrap();
+
+            // 默认 1M 下限：跳过
+            let (meta, _out) = run_gen(&new_dir, &[&old_dir], vec![], 1024 * 1024).await;
+            assert!(meta.patches.is_empty(), "small file must be skipped at 1M floor");
+
+            // 0 = 不按大小跳过：生成补丁
+            let (meta, _out) = run_gen(&new_dir, &[&old_dir], vec![], 0).await;
+            assert_eq!(
+                meta.patches.iter().filter(|p| p.file_name == "small.bin").count(),
+                1,
+                "min_size 0 must allow small file patches"
+            );
+        }
+
+        #[tokio::test]
+        async fn abs_limit_filters_oversized_patch() {
+            // 300KB 随机块变化嵌入 2MB 零文件：压缩补丁与压缩全量都 ~300KB 级，
+            // 单独传很小的绝对体积上限应过滤；不传则按硬兜底处理。
+            // 此处验证绝对上限过滤语义：用 small-change 夹具 + 极小 abs 上限。
+            let old_dir = tempdir("old");
+            let new_dir = tempdir("new");
+            let size = 1024 * 1024 + 7777;
+            let base = xorshift_bytes(31, size);
+            std::fs::write(old_dir.join("app.bin"), &base).unwrap();
+            let mut new_bytes = base.clone();
+            let region = xorshift_bytes(32, 20 * 1024);
+            new_bytes[5000..5000 + region.len()].copy_from_slice(&region);
+            std::fs::write(new_dir.join("app.bin"), &new_bytes).unwrap();
+
+            // abs 1K 上限：20KB 级补丁必然超过 -> 过滤
+            let (meta, _out) = run_gen(&new_dir, &[&old_dir], vec![abs(1024)], 1024 * 1024).await;
+            assert!(
+                meta.patches.iter().all(|p| p.file_name != "app.bin"),
+                "patch exceeding abs limit must be filtered"
+            );
+            // abs 10M 上限（不叠加默认 50%）：保留
+            let (meta, _out) =
+                run_gen(&new_dir, &[&old_dir], vec![abs(10 * 1024 * 1024)], 1024 * 1024).await;
+            assert_eq!(
+                meta.patches.iter().filter(|p| p.file_name == "app.bin").count(),
+                1,
+                "patch within abs limit must be kept"
+            );
+        }
     }
 }
